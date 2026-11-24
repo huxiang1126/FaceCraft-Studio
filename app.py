@@ -349,11 +349,8 @@ class _WebcamWorker(QThread):
         settings = RenderSettings(
             enhancer="None",
             enhance_strength=0.70,
-            color_match=0.30,
+            color_match=0.25,
             temporal_smooth=True,
-            adaptive_mask=False,
-            multiband_blend=False,
-            identity_boost=False,
             det_size=320,
         )
         smoother = TemporalKeypointSmoother(min_alpha=0.55, max_alpha=0.95)
@@ -562,6 +559,7 @@ class FaceCraftWindow(QMainWindow):
         grid.addWidget(QLabel("高清修复模型"), 0, 0)
         self.cb_enhancer = QComboBox()
         self.cb_enhancer.addItems(self.engine.available_enhancers())
+        self.cb_enhancer.currentIndexChanged.connect(lambda _: self._refresh_preview())
         grid.addWidget(self.cb_enhancer, 0, 1, 1, 2)
 
         self.s_enh, self.lbl_enh = self._add_slider_row(grid, 1, "清晰度融合", 0, 100, 72, "%",
@@ -572,19 +570,17 @@ class FaceCraftWindow(QMainWindow):
                                                             "口播说话多时可拉到 15–25% 防止糊嘴")
         self.s_sharp, self.lbl_sharp = self._add_slider_row(grid, 4, "细节锐化", 0, 100, 0, "%",
                                                             "轻度增强五官锐度")
+        for s in (self.s_enh, self.s_color, self.s_mouth, self.s_sharp):
+            s.sliderReleased.connect(self._refresh_preview)
         l_set.addLayout(grid)
 
         self.chk_smooth = QCheckBox("人脸防抖平滑（减少视频帧间微抖）")
         self.chk_smooth.setChecked(True)
-        self.chk_identity_boost = QCheckBox("高保真融合（自适应脸型 + 空间光影 + 骨相回拉）")
-        self.chk_identity_boost.setChecked(True)
-        self.chk_identity_boost.setToolTip("启用 106 点自适应脸型蒙版、多频段光影融合与高清修复后骨相回拉，显著提升像度与真实感")
         self.chk_cap30 = QCheckBox("自动 30fps 导出（60fps 素材耗时减半，推荐）")
         self.chk_cap30.setChecked(True)
         self.chk_audio = QCheckBox("保留原视频声音")
         self.chk_audio.setChecked(True)
         l_set.addWidget(self.chk_smooth)
-        l_set.addWidget(self.chk_identity_boost)
         l_set.addWidget(self.chk_cap30)
         l_set.addWidget(self.chk_audio)
         left.addWidget(c_set, 1)
@@ -847,7 +843,6 @@ class FaceCraftWindow(QMainWindow):
             self.chk_cap30.setChecked(True)
 
     def _collect_settings(self) -> RenderSettings:
-        hi_fi = self.chk_identity_boost.isChecked()
         return RenderSettings(
             enhancer=self.cb_enhancer.currentText(),
             enhance_strength=self.s_enh.value() / 100.0,
@@ -855,9 +850,6 @@ class FaceCraftWindow(QMainWindow):
             mouth_mask=self.s_mouth.value() / 100.0,
             sharpness=self.s_sharp.value() / 100.0,
             temporal_smooth=self.chk_smooth.isChecked(),
-            adaptive_mask=hi_fi,
-            multiband_blend=hi_fi,
-            identity_boost=hi_fi,
             cap_30fps=self.chk_cap30.isChecked(),
             det_size=640,
             keep_audio=self.chk_audio.isChecked(),
@@ -876,13 +868,16 @@ class FaceCraftWindow(QMainWindow):
                 cb.addItem(f"{c.name} ({len(c.image_paths)}张图)", cid)
             cb.addItem("原脸（不换脸）", None)
             cb.blockSignals(False)
-        # Restore selections
+        # Restore selections; auto-pick first character for live webcam when first added
         idx_s = self.cb_seg_char.findData(cur_seg)
         if idx_s >= 0:
             self.cb_seg_char.setCurrentIndex(idx_s)
-        idx_l = self.cb_live_char.findData(cur_live)
-        if idx_l >= 0:
-            self.cb_live_char.setCurrentIndex(idx_l)
+        if cur_live is None and self.char_order:
+            self.cb_live_char.setCurrentIndex(0)
+        else:
+            idx_l = self.cb_live_char.findData(cur_live)
+            if idx_l >= 0:
+                self.cb_live_char.setCurrentIndex(idx_l)
         self._on_live_char_changed()
 
     def _refresh_char_list(self) -> None:
