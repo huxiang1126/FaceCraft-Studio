@@ -79,6 +79,24 @@ class CharacterProfile:
     image_paths: List[str] = field(default_factory=list)
     embedding: Optional[np.ndarray] = None  # L2-normalized 512-d float32 vector
     thumb_bgr: Optional[np.ndarray] = None
+    ref_embeddings: List[np.ndarray] = field(default_factory=list)
+    ref_yaws: List[float] = field(default_factory=list)
+
+    def resolve_embedding(self, frame_yaw: float) -> Optional[np.ndarray]:
+        """Pose-aware dynamic weighting across multi-angle reference embeddings."""
+        if len(self.ref_embeddings) <= 1 or len(self.ref_embeddings) != len(self.ref_yaws):
+            return self.embedding
+        # Gaussian kernel on normalized yaw difference (sigma=0.22)
+        diffs = np.array([frame_yaw - y for y in self.ref_yaws], dtype=np.float32)
+        weights = np.exp(-((diffs / 0.22) ** 2)) + 0.08
+        weights /= float(np.sum(weights))
+        fused = np.zeros_like(self.ref_embeddings[0], dtype=np.float32)
+        for w, emb in zip(weights, self.ref_embeddings):
+            fused += float(w) * emb
+        norm = float(np.linalg.norm(fused))
+        if norm > 1e-6:
+            fused /= norm
+        return fused
 
 
 @dataclass
@@ -93,10 +111,13 @@ class TimelineSegment:
 class RenderSettings:
     enhancer: str = "GPEN-512"  # "None", "GPEN-512", "GFPGAN-1024"
     enhance_strength: float = 0.72  # 0.0-1.0 blend (preserves likeness vs sharpness)
-    color_match: float = 0.35  # 0.0-1.0 LAB color/lighting transfer
+    color_match: float = 0.40  # 0.0-1.0 spatial lighting + LAB color transfer
     mouth_mask: float = 0.0  # 0.0-1.0 preserve original mouth
     sharpness: float = 0.0  # 0.0-1.0 subtle unsharp mask
     temporal_smooth: bool = True  # adaptive keypoint smoothing
+    adaptive_mask: bool = True  # 106-pt contour-adaptive face mask
+    multiband_blend: bool = True  # 3-level Laplacian pyramid seamless blending
+    identity_boost: bool = True  # post-enhancer lightweight identity re-injection
     cap_30fps: bool = True  # downsample >30fps sources to 30fps for 2x faster render
     det_size: int = 640  # 320 or 640
     keep_audio: bool = True
@@ -253,31 +274,121 @@ def _coreml_providers() -> list:
     return ["CPUExecutionProvider"]
 
 
+def _estimate_yaw_from_kps(kps: np.ndarray) -> float:
+    """Estimate normalized horizontal head yaw from 5-point landmarks.
+
+    Returns ~0.0 for frontal faces, negative for left turn, positive for right turn.
+    """
+    try:
+        left_eye = kps[0]
+        right_eye = kps[1]
+        nose = kps[2]
+        eye_vec = right_eye - left_eye
+        eye_dist = max(float(np.linalg.norm(eye_vec)), 1e-3)
+        eye_mid = 0.5 * (left_eye + right_eye)
+        # Project nose offset onto the eye axis so head roll doesn't pollute yaw
+        axis_u = eye_vec / eye_dist
+        yaw = float(np.dot(nose - eye_mid, axis_u)) / eye_dist
+        return float(np.clip(yaw, -0.75, 0.75))
+    except Exception:
+        return 0.0
+
+
 def _apply_lab_color_match(fake_bgr: np.ndarray, target_bgr: np.ndarray, strength: float) -> np.ndarray:
-    """Subtle LAB color & luminance transfer from target crop onto swapped crop."""
+    """Spatial low-frequency illumination transfer (L) + inner-face chromaticity match (A/B)."""
     if strength <= 0.01:
         return fake_bgr
     try:
         src_lab = cv2.cvtColor(fake_bgr.astype(np.float32) / 255.0, cv2.COLOR_BGR2LAB)
         tgt_lab = cv2.cvtColor(target_bgr.astype(np.float32) / 255.0, cv2.COLOR_BGR2LAB)
-        # Focus statistics on inner face ellipse (avoid hair/background corners)
         h, w = fake_bgr.shape[:2]
         mask = np.zeros((h, w), dtype=np.uint8)
         cv2.ellipse(mask, (w // 2, h // 2), (int(w * 0.36), int(h * 0.36)), 0, 0, 360, 255, -1)
+
+        # 1. Spatial illumination transfer on L channel (preserves side-lighting / shadows)
+        k = max(15, (int(min(h, w) * 0.25) | 1))
+        sigma = max(6.0, min(h, w) * 0.095)
+        src_L = src_lab[:, :, 0]
+        tgt_L = tgt_lab[:, :, 0]
+        src_L_low = cv2.GaussianBlur(src_L, (k, k), sigma)
+        tgt_L_low = cv2.GaussianBlur(tgt_L, (k, k), sigma)
+        # Keep high-frequency facial structure from swapped face, inherit spatial lighting gradient
+        delta_L = np.clip(tgt_L_low - src_L_low, -28.0, 28.0)
+        matched_L = np.clip(src_L + delta_L, 0.0, 100.0)
+
+        # 2. Inner-face A/B chromaticity & skin tone match
         s_mean, s_std = cv2.meanStdDev(src_lab, mask=mask)
         t_mean, t_std = cv2.meanStdDev(tgt_lab, mask=mask)
         s_mean = s_mean.reshape((1, 1, 3))
         s_std = np.maximum(s_std.reshape((1, 1, 3)), 1e-4)
         t_mean = t_mean.reshape((1, 1, 3))
         t_std = np.maximum(t_std.reshape((1, 1, 3)), 1e-4)
-        # Clamp std ratio so extreme lighting doesn't blow out contrast
-        ratio = np.clip(t_std / s_std, 0.7, 1.35)
+        ratio = np.clip(t_std / s_std, 0.75, 1.30)
         matched_lab = (src_lab - s_mean) * ratio + t_mean
+        matched_lab[:, :, 0] = matched_L
+
         blended_lab = src_lab * (1.0 - strength) + matched_lab * strength
         out_bgr = cv2.cvtColor(blended_lab.astype(np.float32), cv2.COLOR_LAB2BGR)
         return np.clip(out_bgr * 255.0, 0, 255).astype(np.uint8)
     except Exception:
         return fake_bgr
+
+
+def _multiband_blend_roi(
+    fake_crop: np.ndarray,
+    tgt_crop: np.ndarray,
+    alpha_u8: np.ndarray,
+    levels: int = 3,
+) -> np.ndarray:
+    """3-level Laplacian pyramid multi-band blending on a tight face ROI.
+
+    Low frequencies transition smoothly across the seam (no color halo), while
+    high frequencies stay crisp on eyes, brows, nose, and lips.
+    """
+    h, w = fake_crop.shape[:2]
+    if min(h, w) < 24:
+        a3 = (alpha_u8.astype(np.float32) / 255.0)[:, :, None]
+        return np.clip(fake_crop.astype(np.float32) * a3 + tgt_crop.astype(np.float32) * (1.0 - a3), 0, 255).astype(np.uint8)
+
+    div = 1 << (levels - 1)
+    pad_h = (div - (h % div)) % div
+    pad_w = (div - (w % div)) % div
+    if pad_h or pad_w:
+        f_img = cv2.copyMakeBorder(fake_crop, 0, pad_h, 0, pad_w, cv2.BORDER_REPLICATE).astype(np.float32)
+        t_img = cv2.copyMakeBorder(tgt_crop, 0, pad_h, 0, pad_w, cv2.BORDER_REPLICATE).astype(np.float32)
+        m_img = cv2.copyMakeBorder(alpha_u8, 0, pad_h, 0, pad_w, cv2.BORDER_REPLICATE).astype(np.float32) / 255.0
+    else:
+        f_img = fake_crop.astype(np.float32)
+        t_img = tgt_crop.astype(np.float32)
+        m_img = alpha_u8.astype(np.float32) / 255.0
+
+    gp_f, gp_t, gp_m = [f_img], [t_img], [m_img]
+    for _ in range(levels - 1):
+        gp_f.append(cv2.pyrDown(gp_f[-1]))
+        gp_t.append(cv2.pyrDown(gp_t[-1]))
+        gp_m.append(cv2.pyrDown(gp_m[-1]))
+
+    lp_f = [gp_f[-1]]
+    lp_t = [gp_t[-1]]
+    for i in range(levels - 1, 0, -1):
+        size_wh = (gp_f[i - 1].shape[1], gp_f[i - 1].shape[0])
+        lp_f.append(gp_f[i - 1] - cv2.pyrUp(gp_f[i], dstsize=size_wh))
+        lp_t.append(gp_t[i - 1] - cv2.pyrUp(gp_t[i], dstsize=size_wh))
+
+    # Blend coarsest level first, then reconstruct upward
+    blended_levels = []
+    for idx, (lf, lt) in enumerate(zip(lp_f, lp_t)):
+        m = gp_m[levels - 1 - idx][:, :, None]
+        blended_levels.append(lf * m + lt * (1.0 - m))
+
+    out = blended_levels[0]
+    for i in range(1, levels):
+        size_wh = (blended_levels[i].shape[1], blended_levels[i].shape[0])
+        out = cv2.pyrUp(out, dstsize=size_wh) + blended_levels[i]
+
+    if pad_h or pad_w:
+        out = out[:h, :w]
+    return np.clip(out, 0, 255).astype(np.uint8)
 
 
 class FaceCraftEngine:
@@ -360,10 +471,13 @@ class FaceCraftEngine:
             self._enhancers[name] = sess
             return sess
 
-    def build_character_embedding(self, image_paths: List[str]) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
-        """Extract and fuse L2-normalized embeddings from 1 or more photos."""
+    def build_character_profile(
+        self, image_paths: List[str]
+    ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], List[np.ndarray], List[float]]:
+        """Extract embeddings + head yaw angles from 1 or more photos for pose-aware fusion."""
         fa = self.get_analyser(640)
         embeddings: List[np.ndarray] = []
+        yaws: List[float] = []
         thumb: Optional[np.ndarray] = None
         for p in image_paths:
             img = imread_unicode(p)
@@ -372,7 +486,6 @@ class FaceCraftEngine:
             bboxes, kpss = fa.det_model.detect(img, max_num=0, metric="default")
             if bboxes is None or bboxes.shape[0] == 0:
                 continue
-            # Pick the largest / most prominent face
             areas = (bboxes[:, 2] - bboxes[:, 0]) * (bboxes[:, 3] - bboxes[:, 1])
             best = int(np.argmax(areas))
             from insightface.app.common import Face
@@ -382,6 +495,7 @@ class FaceCraftEngine:
                 rec.get(img, face)
             if getattr(face, "normed_embedding", None) is not None:
                 embeddings.append(face.normed_embedding.astype(np.float32))
+                yaws.append(_estimate_yaw_from_kps(kpss[best]))
                 if thumb is None:
                     h, w = img.shape[:2]
                     x1, y1, x2, y2 = bboxes[best, :4].astype(int)
@@ -393,12 +507,17 @@ class FaceCraftEngine:
                     y2 = min(h, y2 + pad_y)
                     thumb = img[y1:y2, x1:x2].copy()
         if not embeddings:
-            return None, None
+            return None, None, [], []
         fused = np.mean(embeddings, axis=0)
         norm = np.linalg.norm(fused)
         if norm > 1e-6:
             fused = fused / norm
-        return fused.astype(np.float32), thumb
+        return fused.astype(np.float32), thumb, embeddings, yaws
+
+    def build_character_embedding(self, image_paths: List[str]) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+        """Backward-compatible wrapper returning (fused_embedding, thumb)."""
+        fused, thumb, _, _ = self.build_character_profile(image_paths)
+        return fused, thumb
 
     def _get_soft_alpha(self, size: int) -> np.ndarray:
         if size not in self._soft_alpha_cache:
@@ -413,7 +532,42 @@ class FaceCraftEngine:
             self._soft_alpha_cache[size] = mask
         return self._soft_alpha_cache[size]
 
+    def _build_adaptive_face_mask(self, lmk_106: np.ndarray, M: np.ndarray, size: int) -> np.ndarray:
+        """Build a 106-pt contour-adaptive soft mask in aligned crop space."""
+        try:
+            if lmk_106 is None or len(lmk_106) < 68:
+                return self._get_soft_alpha(size)
+            pts = (M[:, :2] @ lmk_106.astype(np.float32).T).T + M[:, 2]
+            if not np.all(np.isfinite(pts)):
+                return self._get_soft_alpha(size)
+            # Slightly expand brow/forehead top points upward for natural hairline blending
+            min_y = float(np.min(pts[:, 1]))
+            max_y = float(np.max(pts[:, 1]))
+            face_h = max(max_y - min_y, 20.0)
+            top_mask = pts[:, 1] < (min_y + face_h * 0.22)
+            pts_adj = pts.copy()
+            pts_adj[top_mask, 1] -= face_h * 0.08
+
+            hull = cv2.convexHull(pts_adj.astype(np.int32))
+            poly_mask = np.zeros((size, size), dtype=np.uint8)
+            cv2.fillConvexPoly(poly_mask, hull, 255)
+            # Slight erosion keeps seam cleanly inside the real jawline/hair boundary
+            erode_k = max(3, int(size * 0.03) | 1)
+            poly_mask = cv2.erode(poly_mask, np.ones((erode_k, erode_k), np.uint8), iterations=1)
+            blur_k = max(15, int(size * 0.17) | 1)
+            poly_mask = cv2.GaussianBlur(poly_mask, (blur_k, blur_k), blur_k * 0.35)
+            # Bound by a safe outer border so crop edges never show hard lines
+            border = np.zeros((size, size), dtype=np.uint8)
+            pad = max(4, int(size * 0.05))
+            border[pad:size - pad, pad:size - pad] = 255
+            border = cv2.GaussianBlur(border, (15, 15), 5)
+            combined = (poly_mask.astype(np.float32) * (border.astype(np.float32) / 255.0))
+            return np.clip(combined, 0, 255).astype(np.uint8)
+        except Exception:
+            return self._get_soft_alpha(size)
+
     def _get_enhancer_mask(self, size: int) -> np.ndarray:
+        """Zoned enhancer weight mask: full clarity on skin, gentler (~78%) on eyes/nose to preserve identity."""
         if size not in self._enh_mask_cache:
             m = np.ones((size, size), dtype=np.float32)
             b = max(1, int(size * 0.08))
@@ -423,7 +577,18 @@ class FaceCraftEngine:
             m[-b:, :] *= rd[:, None]
             m[:, :b] *= ru[None, :]
             m[:, -b:] *= rd[None, :]
-            self._enh_mask_cache[size] = (m * 255.0).astype(np.uint8)
+            # Attenuate enhancer strength slightly over core eye-nose identity zone
+            id_zone = np.zeros((size, size), dtype=np.float32)
+            cv2.ellipse(
+                id_zone,
+                (int(size * 0.50), int(size * 0.50)),
+                (int(size * 0.24), int(size * 0.16)),
+                0, 0, 360, 1.0, -1,
+            )
+            k = max(31, int(size * 0.15) | 1)
+            id_zone = cv2.GaussianBlur(id_zone, (k, k), k * 0.35)
+            m *= (1.0 - 0.22 * id_zone)
+            self._enh_mask_cache[size] = np.clip(m * 255.0, 0, 255).astype(np.uint8)
         return self._enh_mask_cache[size]
 
     def _apply_mouth_mask(
@@ -523,15 +688,31 @@ class FaceCraftEngine:
         frame[y1:y2, x1:x2] = np.clip(blended, 0, 255).astype(np.uint8)
         return frame
 
+    def _run_swapper_crop(self, swapper, aimg: np.ndarray, latent: np.ndarray) -> np.ndarray:
+        blob = cv2.dnn.blobFromImage(
+            aimg,
+            1.0 / swapper.input_std,
+            swapper.input_size,
+            (swapper.input_mean,) * 3,
+            swapRB=True,
+        )
+        pred = swapper.session.run(
+            swapper.output_names,
+            {swapper.input_names[0]: blob, swapper.input_names[1]: latent},
+        )[0]
+        bgr_fake = np.clip(255.0 * pred.transpose((0, 2, 3, 1))[0], 0, 255).astype(np.uint8)
+        return np.ascontiguousarray(bgr_fake[:, :, ::-1])
+
     def swap_frame(
         self,
         frame: np.ndarray,
         source_embedding: np.ndarray,
         settings: RenderSettings,
         smoother: Optional[TemporalKeypointSmoother] = None,
+        character: Optional[CharacterProfile] = None,
     ) -> np.ndarray:
-        """Swap the primary face in `frame` using `source_embedding`."""
-        if frame is None or source_embedding is None:
+        """Swap the primary face in `frame` using `source_embedding` (or pose-aware `character`)."""
+        if frame is None or (source_embedding is None and character is None):
             return frame
 
         fa = self.get_analyser(settings.det_size)
@@ -549,33 +730,40 @@ class FaceCraftEngine:
         raw_kps = kpss[best].astype(np.float32)
         kps = smoother.smooth(raw_kps) if (smoother is not None and settings.temporal_smooth) else raw_kps
 
+        # Pose-aware multi-photo embedding routing when character has multiple reference angles
+        active_emb = source_embedding
+        if character is not None:
+            frame_yaw = _estimate_yaw_from_kps(kps)
+            resolved = character.resolve_embedding(frame_yaw)
+            if resolved is not None:
+                active_emb = resolved
+        if active_emb is None:
+            return frame
+
         # Align 128x128 face crop
         input_size = swapper.input_size[0]
         aimg, M = face_align.norm_crop2(frame, kps, input_size)
 
+        # Compute 106-pt landmarks once if needed for adaptive face mask or mouth preservation
+        face_obj = None
+        if settings.adaptive_mask or settings.mouth_mask > 0.02:
+            from insightface.app.common import Face
+            face_obj = Face(bbox=bboxes[best, :4], kps=kps, det_score=bboxes[best, 4])
+            lmk_model = fa.models.get("landmark_2d_106")
+            if lmk_model is not None:
+                lmk_model.get(frame, face_obj)
+
         # Run inswapper ONNX session
-        blob = cv2.dnn.blobFromImage(
-            aimg,
-            1.0 / swapper.input_std,
-            swapper.input_size,
-            (swapper.input_mean,) * 3,
-            swapRB=True,
-        )
-        latent = source_embedding.reshape((1, -1))
+        latent = active_emb.reshape((1, -1))
         latent = np.dot(latent, swapper.emap)
         latent /= max(float(np.linalg.norm(latent)), 1e-6)
-        pred = swapper.session.run(
-            swapper.output_names,
-            {swapper.input_names[0]: blob, swapper.input_names[1]: latent},
-        )[0]
-        bgr_fake = np.clip(255.0 * pred.transpose((0, 2, 3, 1))[0], 0, 255).astype(np.uint8)
-        bgr_fake = np.ascontiguousarray(bgr_fake[:, :, ::-1])
+        bgr_fake = self._run_swapper_crop(swapper, aimg, latent)
 
-        # Optional subtle LAB color/lighting transfer on aligned crop
+        # Spatial illumination gradient + LAB chromaticity match
         if settings.color_match > 0.01:
             bgr_fake = _apply_lab_color_match(bgr_fake, aimg, settings.color_match)
 
-        # Paste back onto frame using feathered elliptical mask
+        # Paste back onto frame using contour-adaptive mask + optional multi-band pyramid blend
         out = frame.copy()
         h, w = out.shape[:2]
         IM = cv2.invertAffineTransform(M)
@@ -588,35 +776,61 @@ class FaceCraftEngine:
         x2 = min(w, int(np.ceil(t[:, 0].max())) + 3)
         y1 = max(0, int(np.floor(t[:, 1].min())) - 2)
         y2 = min(h, int(np.ceil(t[:, 1].max())) + 3)
+        soft_alpha = (
+            self._build_adaptive_face_mask(getattr(face_obj, "landmark_2d_106", None), M, input_size)
+            if (settings.adaptive_mask and face_obj is not None)
+            else self._get_soft_alpha(input_size)
+        )
         if x2 > x1 and y2 > y1:
             IM_crop = IM.copy()
             IM_crop[0, 2] -= x1
             IM_crop[1, 2] -= y1
             cw, ch = x2 - x1, y2 - y1
-            soft_alpha = self._get_soft_alpha(input_size)
             fake_crop = cv2.warpAffine(bgr_fake, IM_crop, (cw, ch), borderMode=cv2.BORDER_REPLICATE)
             alpha_crop = cv2.warpAffine(soft_alpha, IM_crop, (cw, ch), borderValue=0)
-            a3 = cv2.merge([alpha_crop, alpha_crop, alpha_crop])
-            inv_a3 = 255 - a3
             tgt_crop = out[y1:y2, x1:x2]
-            blended = cv2.add(
-                cv2.multiply(fake_crop, a3, scale=1.0 / 255.0),
-                cv2.multiply(tgt_crop, inv_a3, scale=1.0 / 255.0),
-            )
-            out[y1:y2, x1:x2] = blended
+            if settings.multiband_blend:
+                out[y1:y2, x1:x2] = _multiband_blend_roi(fake_crop, tgt_crop, alpha_crop, levels=3)
+            else:
+                a3 = cv2.merge([alpha_crop, alpha_crop, alpha_crop])
+                inv_a3 = 255 - a3
+                out[y1:y2, x1:x2] = cv2.add(
+                    cv2.multiply(fake_crop, a3, scale=1.0 / 255.0),
+                    cv2.multiply(tgt_crop, inv_a3, scale=1.0 / 255.0),
+                )
 
-        # Optional face enhancer with controllable likeness blend
+        # Optional zoned face enhancer (preserves eye/nose identity while sharpening skin)
         if settings.enhancer != "None" and settings.enhance_strength > 0.01:
             out = self._enhance_face_blended(out, kps, settings.enhancer, settings.enhance_strength)
 
-        # Optional mouth mask (106-pt landmark computed only when enabled)
-        if settings.mouth_mask > 0.02:
-            from insightface.app.common import Face
-            face_obj = Face(bbox=bboxes[best, :4], kps=kps, det_score=bboxes[best, 4])
-            lmk_model = fa.models.get("landmark_2d_106")
-            if lmk_model is not None:
-                lmk_model.get(frame, face_obj)
-                out = self._apply_mouth_mask(out, frame, face_obj, settings.mouth_mask)
+            # Optional lightweight identity re-injection to recover likeness smoothed by enhancer
+            if settings.identity_boost and x2 > x1 and y2 > y1:
+                aimg2, _ = face_align.norm_crop2(out, kps, input_size)
+                bgr_fake2 = self._run_swapper_crop(swapper, aimg2, latent)
+                if settings.color_match > 0.01:
+                    bgr_fake2 = _apply_lab_color_match(bgr_fake2, aimg2, min(settings.color_match, 0.5))
+                IM_crop = IM.copy()
+                IM_crop[0, 2] -= x1
+                IM_crop[1, 2] -= y1
+                cw, ch = x2 - x1, y2 - y1
+                # Focus re-injection gently (20%) on inner facial features
+                core_mask = np.zeros((input_size, input_size), dtype=np.uint8)
+                cv2.ellipse(
+                    core_mask,
+                    (input_size // 2, int(input_size * 0.48)),
+                    (int(input_size * 0.30), int(input_size * 0.24)),
+                    0, 0, 360, 255, -1,
+                )
+                core_mask = cv2.GaussianBlur(core_mask, (25, 25), 9)
+                fake_crop2 = cv2.warpAffine(bgr_fake2, IM_crop, (cw, ch), borderMode=cv2.BORDER_REPLICATE)
+                alpha_core = cv2.warpAffine(core_mask, IM_crop, (cw, ch), borderValue=0).astype(np.float32) * (0.20 / 255.0)
+                ac3 = alpha_core[:, :, None]
+                roi_enh = out[y1:y2, x1:x2].astype(np.float32)
+                out[y1:y2, x1:x2] = np.clip(fake_crop2.astype(np.float32) * ac3 + roi_enh * (1.0 - ac3), 0, 255).astype(np.uint8)
+
+        # Optional mouth mask (reuses already-computed 106-pt landmarks)
+        if settings.mouth_mask > 0.02 and face_obj is not None:
+            out = self._apply_mouth_mask(out, frame, face_obj, settings.mouth_mask)
 
         # Optional subtle sharpening on face ROI
         if settings.sharpness > 0.05 and x2 > x1 and y2 > y1:
@@ -724,7 +938,7 @@ class FaceCraftEngine:
 
                 char = characters.get(char_id) if char_id else None
                 if char is not None and char.embedding is not None:
-                    out_frame = self.swap_frame(frame, char.embedding, settings, smoother=smoother)
+                    out_frame = self.swap_frame(frame, char.embedding, settings, smoother=smoother, character=char)
                     active_name = char.name
                 else:
                     out_frame = frame

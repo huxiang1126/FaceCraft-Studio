@@ -262,7 +262,7 @@ class _RenderWorker(QThread):
                 if char is None or char.embedding is None:
                     self.finished.emit(False, "请先添加并选择一个角色人脸", "")
                     return
-                out = self.engine.swap_frame(img, char.embedding, self.settings)
+                out = self.engine.swap_frame(img, char.embedding, self.settings, character=char)
                 ok = imwrite_unicode(self.output_path, out)
                 if ok:
                     self.progress.emit(1, 1, 1.0, out, char.name)
@@ -301,15 +301,23 @@ class _WebcamWorker(QThread):
         self.stop_event = threading.Event()
         self._lock = threading.Lock()
         self._embedding: Optional[np.ndarray] = None
+        self._character: Optional[CharacterProfile] = None
         self._async_mode: bool = True
-        self._color_match: float = 0.25
+        self._color_match: float = 0.30
         self._mirror: bool = True
         self._enhancer: str = "None"
         self._enhance_strength: float = 0.70
 
+    def set_character(self, char: Optional[CharacterProfile]) -> None:
+        with self._lock:
+            self._character = char
+            self._embedding = char.embedding if char is not None else None
+
     def set_embedding(self, emb: Optional[np.ndarray]) -> None:
         with self._lock:
             self._embedding = emb
+            if emb is None:
+                self._character = None
 
     def set_options(
         self,
@@ -341,8 +349,11 @@ class _WebcamWorker(QThread):
         settings = RenderSettings(
             enhancer="None",
             enhance_strength=0.70,
-            color_match=0.25,
+            color_match=0.30,
             temporal_smooth=True,
+            adaptive_mask=False,
+            multiband_blend=False,
+            identity_boost=False,
             det_size=320,
         )
         smoother = TemporalKeypointSmoother(min_alpha=0.55, max_alpha=0.95)
@@ -355,7 +366,7 @@ class _WebcamWorker(QThread):
         def _bg_swap():
             while not swap_stop.is_set():
                 try:
-                    f, emb, cm, enh, enh_s = swap_q.get(timeout=0.05)
+                    f, emb, char, cm, enh, enh_s = swap_q.get(timeout=0.05)
                 except queue.Empty:
                     continue
                 if emb is None:
@@ -365,7 +376,7 @@ class _WebcamWorker(QThread):
                 settings.enhancer = enh
                 settings.enhance_strength = enh_s
                 try:
-                    latest_swapped[0] = self.engine.swap_frame(f, emb, settings, smoother=smoother)
+                    latest_swapped[0] = self.engine.swap_frame(f, emb, settings, smoother=smoother, character=char)
                 except Exception:
                     pass
 
@@ -383,6 +394,7 @@ class _WebcamWorker(QThread):
                     continue
                 with self._lock:
                     emb = self._embedding
+                    char = self._character
                     async_mode = self._async_mode
                     cm = self._color_match
                     mirror = self._mirror
@@ -398,7 +410,7 @@ class _WebcamWorker(QThread):
                     try:
                         if swap_q.full():
                             swap_q.get_nowait()
-                        swap_q.put_nowait((frame.copy(), emb, cm, enh, enh_s))
+                        swap_q.put_nowait((frame.copy(), emb, char, cm, enh, enh_s))
                     except Exception:
                         pass
                     out = latest_swapped[0] if latest_swapped[0] is not None else frame
@@ -407,7 +419,7 @@ class _WebcamWorker(QThread):
                     settings.enhancer = enh
                     settings.enhance_strength = enh_s
                     try:
-                        out = self.engine.swap_frame(frame, emb, settings, smoother=smoother)
+                        out = self.engine.swap_frame(frame, emb, settings, smoother=smoother, character=char)
                     except Exception:
                         out = frame
 
@@ -564,11 +576,15 @@ class FaceCraftWindow(QMainWindow):
 
         self.chk_smooth = QCheckBox("人脸防抖平滑（减少视频帧间微抖）")
         self.chk_smooth.setChecked(True)
+        self.chk_identity_boost = QCheckBox("高保真融合（自适应脸型 + 空间光影 + 骨相回拉）")
+        self.chk_identity_boost.setChecked(True)
+        self.chk_identity_boost.setToolTip("启用 106 点自适应脸型蒙版、多频段光影融合与高清修复后骨相回拉，显著提升像度与真实感")
         self.chk_cap30 = QCheckBox("自动 30fps 导出（60fps 素材耗时减半，推荐）")
         self.chk_cap30.setChecked(True)
         self.chk_audio = QCheckBox("保留原视频声音")
         self.chk_audio.setChecked(True)
         l_set.addWidget(self.chk_smooth)
+        l_set.addWidget(self.chk_identity_boost)
         l_set.addWidget(self.chk_cap30)
         l_set.addWidget(self.chk_audio)
         left.addWidget(c_set, 1)
@@ -831,6 +847,7 @@ class FaceCraftWindow(QMainWindow):
             self.chk_cap30.setChecked(True)
 
     def _collect_settings(self) -> RenderSettings:
+        hi_fi = self.chk_identity_boost.isChecked()
         return RenderSettings(
             enhancer=self.cb_enhancer.currentText(),
             enhance_strength=self.s_enh.value() / 100.0,
@@ -838,6 +855,9 @@ class FaceCraftWindow(QMainWindow):
             mouth_mask=self.s_mouth.value() / 100.0,
             sharpness=self.s_sharp.value() / 100.0,
             temporal_smooth=self.chk_smooth.isChecked(),
+            adaptive_mask=hi_fi,
+            multiband_blend=hi_fi,
+            identity_boost=hi_fi,
             cap_30fps=self.chk_cap30.isChecked(),
             det_size=640,
             keep_audio=self.chk_audio.isChecked(),
@@ -896,12 +916,19 @@ class FaceCraftWindow(QMainWindow):
             return
         self.lbl_status.setText("正在提取人脸特征...")
         QApplication.processEvents()
-        emb, thumb = self.engine.build_character_embedding(paths)
+        emb, thumb, ref_embs, ref_yaws = self.engine.build_character_profile(paths)
         if emb is None:
             QMessageBox.warning(self, "未检测到人脸", "所选照片中没有检测到清晰的人脸，请换一张正脸照。")
             self.lbl_status.setText("就绪")
             return
-        char = CharacterProfile(name=name.strip(), image_paths=list(paths), embedding=emb, thumb_bgr=thumb)
+        char = CharacterProfile(
+            name=name.strip(),
+            image_paths=list(paths),
+            embedding=emb,
+            thumb_bgr=thumb,
+            ref_embeddings=ref_embs,
+            ref_yaws=ref_yaws,
+        )
         self.characters[char.id] = char
         self.char_order.append(char.id)
         self._refresh_char_list()
@@ -910,7 +937,7 @@ class FaceCraftWindow(QMainWindow):
             idx_l = self.cb_live_char.findData(char.id)
             if idx_l >= 0:
                 self.cb_live_char.setCurrentIndex(idx_l)
-        self.lbl_status.setText(f"已添加角色：{char.name}（{len(paths)} 张参考图融合）")
+        self.lbl_status.setText(f"已添加角色：{char.name}（{len(ref_embs)} 张多角度参考图）")
         self._refresh_preview()
 
     def _on_add_ref_photo(self) -> None:
@@ -928,12 +955,14 @@ class FaceCraftWindow(QMainWindow):
         merged = c.image_paths + [p for p in paths if p not in c.image_paths]
         self.lbl_status.setText(f"正在融合 {c.name} 的 {len(merged)} 张参考图特征...")
         QApplication.processEvents()
-        emb, thumb = self.engine.build_character_embedding(merged)
+        emb, thumb, ref_embs, ref_yaws = self.engine.build_character_profile(merged)
         if emb is None:
             QMessageBox.warning(self, "提示", "追加的照片未能提取出有效人脸。")
             return
         c.image_paths = merged
         c.embedding = emb
+        c.ref_embeddings = ref_embs
+        c.ref_yaws = ref_yaws
         if thumb is not None:
             c.thumb_bgr = thumb
         self._refresh_char_list()
@@ -1024,7 +1053,7 @@ class FaceCraftWindow(QMainWindow):
             QApplication.processEvents()
             try:
                 self.current_swapped_frame = self.engine.swap_frame(
-                    self.current_raw_frame, char.embedding, self._collect_settings()
+                    self.current_raw_frame, char.embedding, self._collect_settings(), character=char
                 )
                 self._show_swapped_preview()
                 self.lbl_status.setText(f"预览已更新 · 当前角色：{char.name}（按住「按住对比原图」可对比）")
@@ -1207,7 +1236,7 @@ class FaceCraftWindow(QMainWindow):
             return
         cid = self.cb_live_char.currentData()
         char = self.characters.get(cid) if cid else None
-        self.webcam_worker.set_embedding(char.embedding if char else None)
+        self.webcam_worker.set_character(char)
 
     def _on_live_enh_changed(self, val: int) -> None:
         self.lbl_live_enh.setText(f"{val}%")
