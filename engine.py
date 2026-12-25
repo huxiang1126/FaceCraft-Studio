@@ -53,7 +53,9 @@ def _resolve_default_models_dir() -> str:
 
 
 DEFAULT_MODELS_DIR = _resolve_default_models_dir()
-COREML_CACHE_DIR = os.path.join(DEFAULT_MODELS_DIR, ".coreml_cache")
+COREML_CACHE_DIR = os.path.expanduser("~/Library/Caches/FaceCraft Studio/coreml")
+if shutil.which("ffmpeg") is None:  # apps opened from the Finder do not see Homebrew
+    os.environ["PATH"] = os.pathsep.join(["/opt/homebrew/bin", "/usr/local/bin", os.environ.get("PATH", "")])
 IS_APPLE_SILICON = platform.system() == "Darwin" and platform.machine() == "arm64"
 
 # Standard FFHQ 5-point template for 512x512 enhancers
@@ -310,22 +312,42 @@ def _apply_lab_color_match(fake_bgr: np.ndarray, target_bgr: np.ndarray, strengt
         return fake_bgr
 
 
-def _restore_texture(fake: np.ndarray, small: np.ndarray, fine: np.ndarray, strength: float) -> np.ndarray:
+def _settle_interleave(fake: np.ndarray, original: np.ndarray) -> np.ndarray:
+    """Remove the saw teeth left where the interleaved passes disagree by a pixel along an edge.
+
+    Pixel-to-pixel jumps are only kept as far as the original picture has them at the same place.
+    """
+    kernel = np.array([0.25, 0.5, 0.25], np.float32)
+
+    def split(img):
+        img = img.astype(np.float32)
+        soft = cv2.sepFilter2D(img, -1, kernel, kernel)
+        return soft, img - soft
+
+    soft, jump = split(fake)
+    _, real = split(original)
+    limit = cv2.blur(np.abs(real), (3, 3)) * 0.6 + 0.6
+    return np.clip(soft + np.clip(jump, -limit, limit), 0, 255).astype(np.uint8)
+
+
+def _restore_texture(fake: np.ndarray, small: np.ndarray, fine: np.ndarray, strength: float,
+                     crispness: float = 0.45) -> np.ndarray:
     """Enlarge a swapped crop and add the fine structure of the original that the model cannot output.
 
     Only where old and new face agree in shape, so old lashes or lip lines are not stamped on.
     """
     size, side = fine.shape[0], small.shape[0]
+    k = side / 128.0  # the look of "same shape" is judged at the same scale whatever the crop size
     big = cv2.resize(fake, (size, size), interpolation=cv2.INTER_CUBIC)
     base = cv2.resize(small, (size, size), interpolation=cv2.INTER_CUBIC)
     old = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.float32)
     new = cv2.cvtColor(fake, cv2.COLOR_BGR2GRAY).astype(np.float32)
-    differ = (old - cv2.GaussianBlur(old, (0, 0), 4)) - (new - cv2.GaussianBlur(new, (0, 0), 4))
-    agree = np.exp(-np.square(cv2.GaussianBlur(np.abs(differ), (0, 0), 2) / 9.0)) * strength
+    differ = (old - cv2.GaussianBlur(old, (0, 0), 4 * k)) - (new - cv2.GaussianBlur(new, (0, 0), 4 * k))
+    agree = np.exp(-np.square(cv2.GaussianBlur(np.abs(differ), (0, 0), 2 * k) / 9.0)) * strength
     agree = cv2.resize(agree, (size, size), interpolation=cv2.INTER_LINEAR)
     extra = cv2.multiply(cv2.subtract(fine, base, dtype=cv2.CV_32F), cv2.merge([agree] * 3))
     # a touch of crispness for eyes and lips, which get nothing from the original
-    crisp = cv2.addWeighted(big, 1.0 + 0.45 * strength, cv2.GaussianBlur(big, (0, 0), size / side), -0.45 * strength, 0)
+    crisp = cv2.addWeighted(big, 1.0 + crispness * strength, cv2.GaussianBlur(big, (0, 0), size / side), -crispness * strength, 0)
     return cv2.add(crisp, extra, dtype=cv2.CV_8U)
 
 
@@ -339,7 +361,7 @@ class FaceCraftEngine:
         self._swapper = None
         self._enhancers: Dict[str, ort.InferenceSession] = {}
         self._soft_alpha_cache: Dict[int, np.ndarray] = {}
-        self._enh_mask_cache: Dict[int, np.ndarray] = {}
+        self._enh_mask_cache: Dict[Tuple[int, float], np.ndarray] = {}
 
     def _pick_model(self, *candidates: str) -> Optional[str]:
         for name in candidates:
@@ -539,22 +561,36 @@ class FaceCraftEngine:
                 (int(size * 0.44), int(size * 0.44)),
                 0, 0, 360, 255, -1,
             )
-            mask = cv2.GaussianBlur(mask, (31, 31), 12)
-            self._soft_alpha_cache[size] = mask
+            mask = cv2.GaussianBlur(mask, (31, 31), 12).astype(np.float32)
+            # fade to exactly nothing at the border of the crop, otherwise its edges show as faint lines
+            edge = float(max(mask[0].max(), mask[-1].max(), mask[:, 0].max(), mask[:, -1].max()))
+            mask = np.clip((mask - edge) / (mask.max() - edge), 0.0, 1.0)
+            self._soft_alpha_cache[size] = np.rint(mask * 255.0).astype(np.uint8)
         return self._soft_alpha_cache[size]
 
-    def _get_enhancer_mask(self, size: int) -> np.ndarray:
-        if size not in self._enh_mask_cache:
-            m = np.ones((size, size), dtype=np.float32)
-            b = max(1, int(size * 0.08))
-            ru = np.linspace(0.0, 1.0, b, dtype=np.float32)
-            rd = np.linspace(1.0, 0.0, b, dtype=np.float32)
-            m[:b, :] *= ru[:, None]
-            m[-b:, :] *= rd[:, None]
-            m[:, :b] *= ru[None, :]
-            m[:, -b:] *= rd[None, :]
-            self._enh_mask_cache[size] = (m * 255.0).astype(np.uint8)
-        return self._enh_mask_cache[size]
+    def _get_enhancer_mask(self, template: np.ndarray, size: int) -> np.ndarray:
+        """Where the repair model may help: eyes, brows and mouth fully, skin a little, hair and background never.
+
+        Repairing the whole square is what makes skin look polished and backgrounds flicker.
+        """
+        key = (size, float(template[0, 0]))
+        if key not in self._enh_mask_cache:
+            pts = template * (size / 512.0)
+            span = float(np.linalg.norm(pts[1] - pts[0]))
+            y, x = np.mgrid[0:size, 0:size].astype(np.float32)
+
+            def blob(cx, cy, rx, ry):
+                d = np.sqrt(((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2)
+                return np.clip((1.35 - d) / 0.7, 0.0, 1.0)
+
+            mouth = (pts[3] + pts[4]) / 2
+            eyes = (pts[0] + pts[1]) / 2
+            m = 0.3 * blob(eyes[0], (eyes[1] + mouth[1]) / 2, span * 0.95, span * 1.25)
+            for px, py in pts[:2]:
+                m = np.maximum(m, blob(px, py - span * 0.08, span * 0.42, span * 0.34))
+            m = np.maximum(m, blob(mouth[0], mouth[1], span * 0.55, span * 0.3))
+            self._enh_mask_cache[key] = np.rint(m * 255.0).astype(np.uint8)
+        return self._enh_mask_cache[key]
 
     def _apply_mouth_mask(
         self,
@@ -652,7 +688,7 @@ class FaceCraftEngine:
         inv_crop[0, 2] -= x1
         inv_crop[1, 2] -= y1
         warped_enh = cv2.warpAffine(enh, inv_crop, (cw, ch), borderValue=(0, 0, 0))
-        mask_u8 = self._get_enhancer_mask(align_size)
+        mask_u8 = self._get_enhancer_mask(template, align_size)
         warped_mask = cv2.warpAffine(mask_u8, inv_crop, (cw, ch), borderValue=0)
         alpha = (warped_mask.astype(np.float32) / 255.0) * float(np.clip(strength, 0.0, 1.0))
         a3 = alpha[:, :, None]
@@ -740,6 +776,7 @@ class FaceCraftEngine:
                 for ox in range(fine):
                     bgr_fake[oy::fine, ox::fine] = self._run_swapper_crop(
                         swapper, np.ascontiguousarray(aimg[oy::fine, ox::fine]), latent)
+            bgr_fake = _settle_interleave(bgr_fake, aimg)
             input_size *= fine
         else:
             bgr_fake = self._run_swapper_crop(swapper, aimg, latent)
@@ -748,10 +785,11 @@ class FaceCraftEngine:
         if settings.color_match > 0.01:
             bgr_fake = _apply_lab_color_match(bgr_fake, aimg, settings.color_match)
 
-        if settings.texture > 0.01 and fine == 1 and shrink >= 1.2:
-            grow = 4 if shrink >= 2.5 else 2
+        if settings.texture > 0.01 and shrink / fine >= 1.2:
+            grow = 4 if shrink / fine >= 2.5 else 2
             M = _scale_affine(M, grow)
-            bgr_fake = _restore_texture(bgr_fake, aimg, _align_crop(frame, M, input_size * grow), settings.texture)
+            bgr_fake = _restore_texture(bgr_fake, aimg, _align_crop(frame, M, input_size * grow), settings.texture,
+                                        crispness=0.45 if fine == 1 else 0.25)
             input_size *= grow
 
         # Paste back onto frame using clean feathered elliptical mask

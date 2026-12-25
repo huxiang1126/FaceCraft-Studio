@@ -17,7 +17,6 @@ PYTHON = os.path.join(HOME, "venv", "bin", "python")
 MODELS = os.path.join(HOME, "models")
 SAMPLES = os.path.join(HOME, "samples")
 AUDIO_EXTS = (".wav", ".mp3", ".m4a", ".aac", ".flac", ".aiff", ".aif", ".caf", ".ogg")
-MIN_SECONDS = 4.0
 
 Span = Tuple[float, float, str]
 
@@ -35,39 +34,46 @@ def builtin_samples() -> List[Tuple[str, str]]:
             for f in sorted(os.listdir(SAMPLES)) if f.lower().endswith(AUDIO_EXTS) and not f.startswith(".")]
 
 
-def _seconds(path: str) -> float:
-    try:
-        return float(subprocess.check_output(
-            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
-            stderr=subprocess.DEVNULL, timeout=20))
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return 0.0
-
-
-def prepare_sample(source: str, target: str) -> str:
-    """Level the recording, drop long pauses, keep the first 15 s. Returns a problem text or ''."""
-    chain = ("loudnorm=I=-20:TP=-2,aresample=24000,"
-             "silenceremove=start_periods=1:start_threshold=-45dB:stop_periods=-1:stop_duration=0.5:"
-             "stop_silence=0.25:stop_threshold=-45dB")
+def store_original(source: str, target: str) -> bool:
+    """Keep the recording as it was (first 2 minutes), so the voice can be rebuilt better later."""
     os.makedirs(os.path.dirname(target), exist_ok=True)
-    draft = target + ".tmp.wav"
+    cmd = ["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", source, "-vn", "-map", "0:a:0", "-t", "120",
+           "-ar", "44100", "-ac", "2", "-c:a", "flac", target]
     try:
-        result = subprocess.run(
-            ["ffmpeg", "-v", "error", "-nostdin", "-y", "-t", "90", "-i", source, "-vn", "-map", "0:a:0",
-             "-ac", "1", "-af", chain, "-t", "15", "-ar", "24000", "-c:a", "pcm_s16le", draft],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
-        if result.returncode != 0:
-            return "这个文件里没有能用的声音"
-        length = _seconds(draft)
-        if length < MIN_SECONDS:
-            return f"说话的部分只有 {length:.0f} 秒，太短了，录 10 秒左右"
-        os.replace(draft, target)
-        return ""
+        return subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120).returncode == 0
     except (OSError, subprocess.SubprocessError):
-        return "这段声音读不出来"
-    finally:
-        if os.path.isfile(draft):
-            os.remove(draft)
+        return False
+
+
+def prepare_sample(sources: List[str], target: str, stop: Optional[threading.Event] = None) -> Tuple[str, List[str]]:
+    """Build a target voice from one or more recordings. Returns (problem or '', advice)."""
+    draft = os.path.splitext(target)[0] + ".new.wav"
+    draft_print, final_print = (os.path.splitext(p)[0] + ".npy" for p in (draft, target))
+    with tempfile.TemporaryDirectory(prefix="facecraft_voice_") as folder:
+        waves = []
+        for i, source in enumerate(sources):
+            wav = os.path.join(folder, f"{i}.wav")
+            subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", source, "-ar", "44100", "-ac", "2",
+                            "-c:a", "pcm_s16le", wav], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if os.path.isfile(wav):
+                waves.append(wav)
+        if not waves:
+            return "这个文件里没有能用的声音", []
+        try:
+            last = _run_worker({"prepare": waves, "output": draft, "models": MODELS}, folder,
+                               stop or threading.Event(), lambda *_: None)
+            if not last.get("ok"):
+                return str(last.get("error") or "这段声音整理不出来"), []
+            os.replace(draft, target)
+            if os.path.isfile(draft_print):
+                os.replace(draft_print, final_print)
+            elif os.path.isfile(final_print):
+                os.remove(final_print)
+            return "", list(last.get("notes", []))
+        finally:
+            for path in (draft, draft_print):
+                if os.path.isfile(path):
+                    os.remove(path)
 
 
 def plan_spans(characters: Dict[str, CharacterProfile], segments: List[TimelineSegment],
@@ -101,47 +107,55 @@ def plan_spans(characters: Dict[str, CharacterProfile], segments: List[TimelineS
     return spans
 
 
+def _run_worker(job: dict, folder: str, stop: threading.Event, progress: Callable[[float, str], None]) -> dict:
+    """Run one job in the voice environment; returns its last message."""
+    job_file = os.path.join(folder, "job.json")
+    with open(job_file, "w", encoding="utf-8") as handle:
+        json.dump(job, handle)
+    last: dict = {}
+    with open(os.path.join(folder, "log.txt"), "w+", encoding="utf-8") as log:
+        proc = subprocess.Popen([PYTHON, "-I", os.path.join(HERE, "voice_worker.py"), job_file],
+                                stdout=subprocess.PIPE, stderr=log, text=True, encoding="utf-8")
+        finished = threading.Event()
+
+        def _watch() -> None:
+            while not finished.wait(0.2):
+                if stop.is_set():
+                    proc.kill()
+                    return
+
+        threading.Thread(target=_watch, daemon=True).start()
+        try:
+            for line in proc.stdout:
+                try:
+                    last = json.loads(line)
+                except ValueError:
+                    continue
+                if "p" in last:
+                    progress(float(last["p"]), str(last["t"]))
+            proc.wait()
+        finally:
+            finished.set()
+            if proc.poll() is None:
+                proc.kill()
+            proc.stdout.close()
+    return last
+
+
 def convert(video: str, spans: List[Span], output: str, start: float, duration: float,
             stop: threading.Event, progress: Callable[[float, str], None]) -> Tuple[bool, str]:
     """Write `output` (wav): the clip's sound with the voices in `spans` replaced."""
     if not available():
         return False, "变声组件没装好"
     with tempfile.TemporaryDirectory(prefix="facecraft_voice_") as folder:
-        source, job_file = os.path.join(folder, "in.wav"), os.path.join(folder, "job.json")
+        source = os.path.join(folder, "in.wav")
         cmd = ["ffmpeg", "-v", "error", "-nostdin", "-y", "-ss", f"{start:.4f}", "-t", f"{duration:.4f}", "-i", video,
                "-map", "0:a:0", "-af", "aresample=44100:async=1:first_pts=0,apad", "-t", f"{duration:.4f}",
                "-ac", "2", "-c:a", "pcm_s16le", source]
         if subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
             return False, "读不出这段视频的声音"
-        with open(job_file, "w", encoding="utf-8") as handle:
-            json.dump({"input": source, "output": output, "models": MODELS, "spans": spans}, handle)
-        with open(os.path.join(folder, "log.txt"), "w+", encoding="utf-8") as log:
-            proc = subprocess.Popen([PYTHON, "-I", os.path.join(HERE, "voice_worker.py"), job_file],
-                                    stdout=subprocess.PIPE, stderr=log, text=True, encoding="utf-8")
-            finished = threading.Event()
-
-            def _watch() -> None:
-                while not finished.wait(0.2):
-                    if stop.is_set():
-                        proc.kill()
-                        return
-
-            threading.Thread(target=_watch, daemon=True).start()
-            last: dict = {}
-            try:
-                for line in proc.stdout:
-                    try:
-                        last = json.loads(line)
-                    except ValueError:
-                        continue
-                    if "p" in last:
-                        progress(float(last["p"]), str(last["t"]))
-                proc.wait()
-            finally:
-                finished.set()
-                if proc.poll() is None:
-                    proc.kill()
-                proc.stdout.close()
+        last = _run_worker({"input": source, "output": output, "models": MODELS, "spans": spans},
+                           folder, stop, progress)
         if stop.is_set():
             return False, "已取消渲染"
         if last.get("ok"):

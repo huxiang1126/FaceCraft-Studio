@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import os
 import shutil
-from typing import Dict, List, Optional
+import time
+import uuid
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -34,17 +36,45 @@ def _existing_voice(char_id: str) -> Optional[str]:
     return path if os.path.isfile(path) else None
 
 
-def set_voice(char: CharacterProfile, source: Optional[str]) -> str:
-    """Give a character a voice (None removes it). Returns a problem text or ''."""
-    if source is None:
-        if os.path.isfile(voice_file(char.id)):
-            os.remove(voice_file(char.id))
-        char.voice_path = None
-        return ""
-    problem = fc_voice.prepare_sample(source, voice_file(char.id))
+def voice_sources(char_id: str) -> List[str]:
+    """Untouched copies of every recording this voice was made from."""
+    folder = os.path.join(CHARACTERS_DIR, char_id, "voice")
+    return [os.path.join(folder, f) for f in sorted(os.listdir(folder)) if f.endswith(".flac")] \
+        if os.path.isdir(folder) else []
+
+
+def clear_voice(char: CharacterProfile) -> None:
+    folder = os.path.join(CHARACTERS_DIR, char.id)
+    for path in [voice_file(char.id), os.path.join(folder, "voice.npy"), *voice_sources(char.id)]:
+        if os.path.isfile(path):
+            os.remove(path)
+    char.voice_path = None
+
+
+def set_voice(char: CharacterProfile, files: List[str], add: bool = False,
+              stop=None) -> Tuple[str, List[str]]:
+    """Give a character a voice from recordings, or add recordings to it. Returns (problem or '', advice)."""
+    folder = os.path.join(CHARACTERS_DIR, char.id, "voice")
+    old = voice_sources(char.id)
+    fresh = []
+    try:
+        for path in files:
+            target = os.path.join(folder, f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:4]}.flac")
+            if fc_voice.store_original(path, target):
+                fresh.append(target)
+            elif os.path.isfile(target):
+                os.remove(target)
+        if not fresh:
+            return "这个文件里没有能用的声音", []
+        problem, notes = fc_voice.prepare_sample((old if add else []) + fresh, voice_file(char.id), stop)
+    except OSError as exc:
+        problem, notes = f"声音存不下来：{exc}", []
+    for path in fresh if problem else ([] if add else old):
+        if os.path.isfile(path):
+            os.remove(path)
     if not problem:
         char.voice_path = voice_file(char.id)
-    return problem
+    return problem, notes
 
 
 def load_settings() -> Dict[str, object]:

@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
 import fc_store as store
 import fc_theme as theme
 import fc_voice
+from fc_record import RecordDialog
 from engine import (
     CharacterProfile, FaceCraftEngine, PersonRule, RenderSettings, TimelineSegment, imwrite_unicode, list_macos_cameras,
 )
@@ -41,6 +42,7 @@ from fc_widgets import (
 )
 from fc_workers import (
     CameraWorker, Media, Plan, PreviewRequest, PreviewResult, ProbeWorker, RenderWorker, StripWorker, StudioWorker,
+    VoicePreviewWorker,
     VoiceSampleWorker,
 )
 
@@ -54,8 +56,8 @@ ENHANCER_LABELS = {"None": "不用", "GPEN-512": "GPEN（慢，对比更强）",
 SMOOTHERS = ("GFPGAN-1024", "GPEN-512")
 # extra clarity, colour, mouth, sharpness, then what the look itself does to every face
 PRESETS = {
-    "natural": (0, 35, 0, 0, dict(detail=2)),
-    "sharp": (55, 35, 0, 0, dict(detail=2)),
+    "natural": (0, 35, 0, 0, dict(detail=2, texture=1.0)),
+    "sharp": (55, 35, 0, 0, dict(detail=2, texture=1.0)),
     "fast": (0, 35, 0, 0, dict(texture=1.0)),
 }
 LOOKS = [
@@ -149,6 +151,7 @@ class FaceCraftWindow(QMainWindow):
         self._playing_source = False
         self._start_at = 0
 
+        self._voice_busy, self._heard = False, ""
         self.voice_player = QMediaPlayer(self)
         self.voice_audio = QAudioOutput(self)
         self.voice_player.setAudioOutput(self.voice_audio)
@@ -462,6 +465,10 @@ class FaceCraftWindow(QMainWindow):
         self.lbl_voice.setObjectName("muted")
         self.lbl_voice.setWordWrap(True)
         voice.addWidget(self.lbl_voice)
+        self.btn_hear_new = QPushButton("先听 8 秒换好的声音")
+        self.btn_hear_new.setToolTip("从播放头这里开始，只换声音，不用等画面")
+        self.btn_hear_new.clicked.connect(self._hear_new_voice)
+        voice.addWidget(self.btn_hear_new)
         self.voice_box.setVisible(fc_voice.available())
         box.addWidget(self.voice_box)
         box.addWidget(self.btn_more)
@@ -727,7 +734,7 @@ class FaceCraftWindow(QMainWindow):
             tile.clicked.connect(self._on_card if tile.kind != "add" else lambda _cid: self._add_character())
             tile.menuRequested.connect(self._on_card_menu)
             tile.photosDropped.connect(lambda cid, files: self._read_photos(files, cid or None))
-            tile.voiceDropped.connect(self._read_voice)
+            tile.voiceDropped.connect(lambda cid, path: self._read_voice(cid, [path]))
         self.lbl_count.setText(f"{len(tiles)} 个角色" if tiles else "")
         char = self.characters.get(active or "")
         self.detail.show_character(char, self._photo_tip(char) if char else "")
@@ -816,9 +823,15 @@ class FaceCraftWindow(QMainWindow):
         menu.exec(pos)
 
     def _fill_voice_menu(self, menu: QMenu, char: CharacterProfile) -> None:
-        menu.addAction("选一段录音…", lambda: self._pick_voice(char.id))
+        menu.addAction("现在录一段…", lambda: self._record_voice(char.id, False))
+        menu.addAction("选录音文件…", lambda: self._pick_voice(char.id, False))
+        if store.voice_sources(char.id):
+            menu.addSeparator()
+            menu.addAction("再加一段，让 TA 更像：现在录…", lambda: self._record_voice(char.id, True))
+            menu.addAction("再加一段，让 TA 更像：选文件…", lambda: self._pick_voice(char.id, True))
+        menu.addSeparator()
         for label, path in fc_voice.builtin_samples():
-            menu.addAction(label, lambda p=path: self._read_voice(char.id, p))
+            menu.addAction(label, lambda p=path: self._read_voice(char.id, [p], agreed=True))
         if char.voice_path:
             menu.addSeparator()
             menu.addAction("去掉声音", lambda: self._drop_voice(char.id))
@@ -833,24 +846,48 @@ class FaceCraftWindow(QMainWindow):
         if files:
             self._read_photos(files, char_id)
 
-    def _pick_voice(self, char_id: str) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "选一段目标声音（10 秒左右，没有配乐）", "", VOICE_FILTER)
-        if path:
-            self._read_voice(char_id, path)
+    def _pick_voice(self, char_id: str, add: bool) -> None:
+        files, _ = QFileDialog.getOpenFileNames(self, "选录音，可以一次选几段（同一个人说话，最好没有配乐）", "", VOICE_FILTER)
+        if files:
+            self._read_voice(char_id, files, add)
 
-    def _read_voice(self, char_id: str, path: str) -> None:
-        if self._rendering() or not fc_voice.available():
+    def _record_voice(self, char_id: str, add: bool) -> None:
+        if self._rendering():
             return
-        self._say("正在整理这段声音…")
-        worker = VoiceSampleWorker(self.characters[char_id], path)
+        self._stop_movie()
+        dialog = RecordDialog(self.characters[char_id].name, self)
+        if dialog.exec() == RecordDialog.DialogCode.Accepted and dialog.path:
+            self._read_voice(char_id, [dialog.path], add, agreed=True, throw_away=True)
+
+    def _may_use_voice(self) -> bool:
+        box = QMessageBox(self)
+        box.setText("这个声音可以用吗？")
+        box.setInformativeText("要是你本人的声音，或者对方知道会拿来变声，并且同意了。")
+        yes = box.addButton("可以用", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("先不用", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        return box.clickedButton() is yes
+
+    def _read_voice(self, char_id: str, files: List[str], add: bool = False, agreed: bool = False,
+                    throw_away: bool = False) -> None:
+        if self._rendering() or not fc_voice.available() or self._voice_busy:
+            return
+        if not agreed and not self._may_use_voice():
+            return
+        self._voice_busy = True
+        self.voice_player.setSource(QUrl())
+        self._say("正在听这段声音，大约十几秒…")
+        worker = VoiceSampleWorker(self.characters[char_id], files, add, throw_away)
         worker.ready.connect(self._on_voice_ready)
         self._run_thread(worker)
 
-    def _on_voice_ready(self, char_id: str, problem: str) -> None:
+    def _on_voice_ready(self, char_id: str, problem: str, notes: list) -> None:
+        self._voice_busy = False
         char = self.characters.get(char_id)
         if char is None:
             return
-        self._say(problem or f"{char.name}：声音加好了，导出时会一起换", warn=bool(problem))
+        done = f"{char.name}：声音加好了，导出时会一起换"
+        self._say(problem or "。".join([done, *notes]), warn=bool(problem or notes))
         self._refresh_characters()
         self._refresh_actions()
 
@@ -860,9 +897,37 @@ class FaceCraftWindow(QMainWindow):
             self.voice_player.setSource(QUrl.fromLocalFile(path))
             self.voice_player.play()
 
+    def _hear_new_voice(self) -> None:
+        if self.media is None or self.media.is_image or self._voice_busy or self._rendering():
+            return
+        start = max(0.0, min(self.timeline.position, self.media.duration - 8.0))
+        length = min(8.0, self.media.duration - start)
+        plan = self._plan()
+        spans = fc_voice.plan_spans(plan.characters, plan.segments, plan.default_char_id, plan.rules, start, start + length)
+        if not spans:
+            self._say("这几秒没有要换的声音，把播放头挪到有声音的角色那段", warn=True)
+            return
+        self._stop_movie()
+        self._voice_busy = True
+        self._refresh_actions()
+        self._say("正在换这 8 秒的声音，大约二十秒…")
+        self._hear_worker = VoicePreviewWorker(self.media.path, spans, start, length)
+        self._hear_worker.ready.connect(self._on_new_voice)
+        self._run_thread(self._hear_worker)
+
+    def _on_new_voice(self, path: str, problem: str) -> None:
+        self._voice_busy = False
+        self._refresh_actions()
+        self._say(problem or "正在放换好的声音", warn=bool(problem))
+        if self._heard and os.path.isfile(self._heard):
+            self.voice_player.setSource(QUrl())
+            os.remove(self._heard)
+        self._heard = path
+        self._hear(path)
+
     def _drop_voice(self, char_id: str) -> None:
         self.voice_player.setSource(QUrl())
-        store.set_voice(self.characters[char_id], None)
+        store.clear_voice(self.characters[char_id])
         self._refresh_characters()
         self._refresh_actions()
 
@@ -1244,6 +1309,8 @@ class FaceCraftWindow(QMainWindow):
         self.btn_export.setText(label)
         usable, hint = self._voice_state()
         self.chk_voice.setEnabled(usable and not busy)
+        self.btn_hear_new.setVisible(usable and self.media is not None and not self.media.is_image)
+        self.btn_hear_new.setEnabled(not busy and not self._voice_busy and self.chk_voice.isChecked())
         self.lbl_voice.setText(hint)
         self.lbl_voice.setVisible(bool(hint))
 
@@ -1566,9 +1633,14 @@ class FaceCraftWindow(QMainWindow):
         self._save_prefs()
         self.worker.quit_soon()
         self.worker.wait(10000)
+        self.voice_player.setSource(QUrl())
         for thread in list(self._threads):
+            if hasattr(thread, "stop_event"):
+                thread.stop_event.set()
             thread.requestInterruption()
-            thread.wait(3000)
+            thread.wait(5000)
+        if self._heard and os.path.isfile(self._heard):
+            os.remove(self._heard)
         event.accept()
 
 

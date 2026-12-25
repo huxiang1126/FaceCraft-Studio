@@ -294,14 +294,36 @@ class RenderWorker(QThread):
 
 class VoiceSampleWorker(QThread):
     """Cleans up a recording and attaches it to a character."""
-    ready = Signal(str, str)  # character id, problem ('' = fine)
+    ready = Signal(str, str, list)  # character id, problem ('' = fine), advice
 
-    def __init__(self, char: CharacterProfile, source: str):
+    def __init__(self, char: CharacterProfile, files: List[str], add: bool, throw_away: bool = False):
         super().__init__()
-        self.char, self.source = char, source
+        self.char, self.files, self.add, self.throw_away = char, files, add, throw_away
+        self.stop_event = threading.Event()
 
     def run(self) -> None:
-        self.ready.emit(self.char.id, fc_store.set_voice(self.char, self.source))
+        problem, notes = fc_store.set_voice(self.char, self.files, self.add, self.stop_event)
+        if self.throw_away:  # a recording made in the app; its original now lives with the character
+            for path in self.files:
+                if os.path.isfile(path):
+                    os.remove(path)
+        self.ready.emit(self.char.id, problem, notes)
+
+
+class VoicePreviewWorker(QThread):
+    """Only the sound of a few seconds, without waiting for pictures."""
+    ready = Signal(str, str)  # wav path or '', problem
+
+    def __init__(self, path: str, spans, start: float, duration: float):
+        super().__init__()
+        self.path, self.spans, self.start_sec, self.duration = path, spans, start, duration
+        self.stop_event = threading.Event()
+
+    def run(self) -> None:
+        out = os.path.join(tempfile.gettempdir(), f"facecraft_hear_{uuid.uuid4().hex[:8]}.wav")
+        ok, note = fc_voice.convert(self.path, self.spans, out, self.start_sec, self.duration,
+                                    self.stop_event, lambda *_: None)
+        self.ready.emit(out if ok and os.path.isfile(out) else "", note)
 
 
 class ProbeWorker(QThread):
