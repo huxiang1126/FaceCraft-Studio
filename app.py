@@ -1,1283 +1,1583 @@
-"""FaceCraft Studio (换脸工坊) — Creator-First macOS Face Swap Studio.
+"""FaceCraft Studio (换脸工坊) — window and interaction logic.
 
-Features:
-- Multi-character library with multi-photo identity fusion.
-- Single-pass multi-character timeline swapping (swap 3+ people in one render).
-- Real-time A/B preview (hold to compare original vs swapped) before rendering.
-- Non-blocking QThread rendering with live preview, ETA, cancel, and Finder reveal.
-- Built-in live webcam preview with real macOS camera enumeration and instant face switch.
+Left: the character wall. Centre: start page, stage and timeline, or the camera. Right: close-up, look, export.
+All model work happens in fc_workers; this file only holds state and wiring.
 """
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
+import hashlib
 import os
-import queue
+import re
 import subprocess
 import sys
+import tempfile
 import threading
-import time
+import uuid
 from datetime import datetime
 from typing import Dict, List, Optional
 
 import cv2
-import numpy as np
-from PySide6.QtCore import QObject, QThread, QTimer, Qt, Signal
-from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoSink
 from PySide6.QtWidgets import (
-    QApplication,
-    QCheckBox,
-    QComboBox,
-    QFileDialog,
-    QFrame,
-    QGridLayout,
-    QHBoxLayout,
-    QInputDialog,
-    QLabel,
-    QListWidget,
-    QListWidgetItem,
-    QMainWindow,
-    QMessageBox,
-    QProgressBar,
-    QPushButton,
-    QSizePolicy,
-    QSlider,
-    QSplitter,
-    QTabWidget,
-    QVBoxLayout,
-    QWidget,
+    QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
+    QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton, QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
 )
 
+import fc_store as store
+import fc_theme as theme
+import fc_voice
 from engine import (
-    CharacterProfile,
-    FaceCraftEngine,
-    RenderSettings,
-    TemporalKeypointSmoother,
-    TimelineSegment,
-    imread_unicode,
-    imwrite_unicode,
-    list_macos_cameras,
-    probe_video_info,
+    CharacterProfile, FaceCraftEngine, PersonRule, RenderSettings, TimelineSegment, imwrite_unicode, list_macos_cameras,
+)
+from fc_panels import Backdrop, CharacterDetail, CloseUp, HomePage, LookPicker, PortraitTile, Switch, tile_grid
+from fc_widgets import (
+    IMAGE_EXTS, VIDEO_EXTS, LabeledSlider, Segmented, Stage, Timeline, avatar, fmt_time, icon_button, rule,
+    section_label,
+)
+from fc_workers import (
+    CameraWorker, Media, Plan, PreviewRequest, PreviewResult, ProbeWorker, RenderWorker, StripWorker, StudioWorker,
+    VoiceSampleWorker,
 )
 
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_OUTPUT_DIR = os.path.join(APP_DIR, "outputs")
-os.makedirs(DEFAULT_OUTPUT_DIR, exist_ok=True)
+DEFAULT_OUTPUT_DIR = os.path.expanduser("~/Movies/换脸工坊")
+IMAGE_FILTER = "图片 (" + " ".join(f"*{e}" for e in IMAGE_EXTS) + ")"
+MEDIA_FILTER = "视频和图片 (" + " ".join(f"*{e}" for e in VIDEO_EXTS + IMAGE_EXTS) + ")"
+VOICE_FILTER = "录音或视频 (" + " ".join(f"*{e}" for e in fc_voice.AUDIO_EXTS + VIDEO_EXTS) + ")"
+SAMPLE_SECONDS = 3.0
 
-IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
-VIDEO_EXTS = (".mp4", ".mov", ".mkv", ".avi", ".m4v", ".webm")
-
-STYLESHEET = """
-QMainWindow, QWidget {
-    background-color: #14161a;
-    color: #e8ecf2;
-    font-family: "PingFang SC", "SF Pro Display", "Helvetica Neue", Arial, sans-serif;
-    font-size: 13px;
+ENHANCER_LABELS = {"None": "不用", "GPEN-512": "GPEN（慢，对比更强）", "GFPGAN-1024": "GFPGAN（推荐）"}
+SMOOTHERS = ("GFPGAN-1024", "GPEN-512")
+# extra clarity, colour, mouth, sharpness, then what the look itself does to every face
+PRESETS = {
+    "natural": (0, 35, 0, 0, dict(detail=2)),
+    "sharp": (55, 35, 0, 0, dict(detail=2)),
+    "fast": (0, 35, 0, 0, dict(texture=1.0)),
 }
-QTabWidget::pane {
-    border: 1px solid #262a33;
-    border-radius: 10px;
-    background-color: #181b21;
-    top: -1px;
-}
-QTabBar::tab {
-    background-color: #1c2028;
-    color: #9aa3b2;
-    padding: 9px 20px;
-    margin-right: 6px;
-    border-top-left-radius: 8px;
-    border-top-right-radius: 8px;
-    font-weight: 600;
-}
-QTabBar::tab:selected {
-    background-color: #2563eb;
-    color: #ffffff;
-}
-QFrame#card {
-    background-color: #1d2129;
-    border: 1px solid #2a303c;
-    border-radius: 10px;
-}
-QLabel#cardTitle {
-    color: #93c5fd;
-    font-size: 13px;
-    font-weight: 700;
-}
-QLabel#muted {
-    color: #8b95a5;
-    font-size: 12px;
-}
-QLabel#previewBox {
-    background-color: #0e1014;
-    border: 1px solid #2a303c;
-    border-radius: 10px;
-    color: #6b7280;
-}
-QPushButton {
-    background-color: #2563eb;
-    color: #ffffff;
-    border: none;
-    border-radius: 7px;
-    padding: 7px 14px;
-    font-weight: 600;
-}
-QPushButton:hover { background-color: #3b82f6; }
-QPushButton:pressed { background-color: #1d4ed8; }
-QPushButton:disabled { background-color: #2f3542; color: #6c7585; }
-QPushButton#secondary {
-    background-color: #282e3a;
-    color: #e2e8f0;
-}
-QPushButton#secondary:hover { background-color: #353d4d; }
-QPushButton#danger {
-    background-color: #dc2626;
-}
-QPushButton#danger:hover { background-color: #ef4444; }
-QPushButton#success {
-    background-color: #16a34a;
-}
-QPushButton#success:hover { background-color: #22c55e; }
-QPushButton#preset {
-    background-color: #232834;
-    border: 1px solid #333b4a;
-    color: #cbd5e1;
-    padding: 6px 10px;
-}
-QPushButton#preset:hover {
-    border-color: #3b82f6;
-    color: #ffffff;
-}
-QComboBox {
-    background-color: #232834;
-    border: 1px solid #353d4d;
-    border-radius: 6px;
-    padding: 5px 10px;
-    min-height: 22px;
-}
-QListWidget {
-    background-color: #15181f;
-    border: 1px solid #2a303c;
-    border-radius: 7px;
-    padding: 4px;
-    outline: none;
-}
-QListWidget::item {
-    padding: 6px 8px;
-    border-radius: 6px;
-    margin-bottom: 3px;
-}
-QListWidget::item:selected {
-    background-color: #2563eb;
-    color: #ffffff;
-}
-QProgressBar {
-    background-color: #14161a;
-    border: 1px solid #2a303c;
-    border-radius: 6px;
-    height: 16px;
-    text-align: center;
-    font-size: 11px;
-}
-QProgressBar::chunk {
-    background-color: #2563eb;
-    border-radius: 5px;
-}
-QSlider::groove:horizontal {
-    height: 5px;
-    background: #2f3542;
-    border-radius: 3px;
-}
-QSlider::handle:horizontal {
-    background: #f8fafc;
-    width: 14px;
-    height: 14px;
-    margin: -5px 0;
-    border-radius: 7px;
-}
-QSlider::sub-page:horizontal {
-    background: #2563eb;
-    border-radius: 3px;
-}
-"""
+LOOKS = [
+    ("natural", "自然", "真实皮肤", "毛孔和发丝都留着，最像真人。推荐"),
+    ("sharp", "精修", "五官更清楚", "在自然的基础上再修一遍，适合特写，会慢一倍左右"),
+    ("fast", "快速", "先出小样", "比自然快几倍，先看看整体"),
+]
+# The camera has its own quality, so trying things out live never changes how films are exported.
+LIVE_LOOKS = {"smooth": dict(texture=1.0), "fine": dict(detail=2)}
 
 
-def bgr_to_qpixmap(bgr: np.ndarray, max_w: int = 0, max_h: int = 0) -> QPixmap:
-    if bgr is None or bgr.size == 0:
-        return QPixmap()
-    h, w = bgr.shape[:2]
-    if max_w > 0 and max_h > 0:
-        scale = min(max_w / max(w, 1), max_h / max(h, 1))
-        if scale < 1.0 or scale > 1.0:
-            nw, nh = max(1, int(w * scale)), max(1, int(h * scale))
-            bgr = cv2.resize(bgr, (nw, nh), interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
-            h, w = bgr.shape[:2]
-    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-    qimg = QImage(rgb.data, w, h, w * 3, QImage.Format.Format_RGB888).copy()
-    return QPixmap.fromImage(qimg)
+def look_settings(key: str, enhancer: str) -> RenderSettings:
+    clarity, colour, _mouth, _sharp, extra = PRESETS[key]
+    return RenderSettings(enhancer=enhancer, enhance_strength=clarity / 100.0, color_match=colour / 100.0, **extra)
 
 
-def fmt_time(sec: float) -> str:
-    sec = max(0.0, float(sec))
-    m = int(sec // 60)
-    s = sec - m * 60
-    return f"{m:02d}:{s:04.1f}"
+def hide_native_title(window: QWidget) -> None:
+    """macOS would print the window title right on top of ours. It stays in the Dock and the Window menu."""
+    if sys.platform != "darwin" or QApplication.platformName() != "cocoa":
+        return
+    objc = ctypes.cdll.LoadLibrary(ctypes.util.find_library("objc"))
+    objc.sel_registerName.restype = ctypes.c_void_p
+    objc.sel_registerName.argtypes = [ctypes.c_char_p]
+    address = ctypes.cast(objc.objc_msgSend, ctypes.c_void_p).value
+    get = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(address)
+    put = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long)(address)
+    native = get(int(window.winId()), objc.sel_registerName(b"window"))
+    if native:
+        put(native, objc.sel_registerName(b"setTitleVisibility:"), 1)  # NSWindowTitleHidden
 
 
-class _RenderWorker(QThread):
-    progress = Signal(int, int, float, object, str)
-    finished = Signal(bool, str, str)
-
-    def __init__(
-        self,
-        engine: FaceCraftEngine,
-        target_path: str,
-        is_image_target: bool,
-        output_path: str,
-        characters: Dict[str, CharacterProfile],
-        segments: List[TimelineSegment],
-        default_char_id: Optional[str],
-        settings: RenderSettings,
-    ):
-        super().__init__()
-        self.engine = engine
-        self.target_path = target_path
-        self.is_image_target = is_image_target
-        self.output_path = output_path
-        self.characters = characters
-        self.segments = segments
-        self.default_char_id = default_char_id
-        self.settings = settings
-        self.stop_event = threading.Event()
-
-    def cancel(self) -> None:
-        self.stop_event.set()
-
-    def run(self) -> None:
-        try:
-            if self.is_image_target:
-                img = imread_unicode(self.target_path)
-                if img is None:
-                    self.finished.emit(False, "无法读取目标图片", "")
-                    return
-                char = self.characters.get(self.default_char_id) if self.default_char_id else None
-                if char is None or char.embedding is None:
-                    self.finished.emit(False, "请先添加并选择一个角色人脸", "")
-                    return
-                out = self.engine.swap_frame(img, char.embedding, self.settings, character=char)
-                ok = imwrite_unicode(self.output_path, out)
-                if ok:
-                    self.progress.emit(1, 1, 1.0, out, char.name)
-                    self.finished.emit(True, "图片换脸导出完成", self.output_path)
-                else:
-                    self.finished.emit(False, "保存图片失败", "")
-            else:
-                def _cb(cur, tot, fps, prev, cname):
-                    self.progress.emit(cur, tot, fps, prev, cname)
-
-                ok, msg = self.engine.render_video_timeline(
-                    video_path=self.target_path,
-                    output_path=self.output_path,
-                    characters=self.characters,
-                    segments=self.segments,
-                    default_char_id=self.default_char_id,
-                    settings=self.settings,
-                    stop_event=self.stop_event,
-                    progress_cb=_cb,
-                )
-                self.finished.emit(ok, msg, self.output_path if ok else "")
-        except Exception as exc:
-            self.finished.emit(False, f"渲染出错: {exc}", "")
-
-
-class _WebcamWorker(QThread):
-    frameReady = Signal(object, float)
-    error = Signal(str)
-
-    def __init__(self, engine: FaceCraftEngine, camera_index: int, width: int, height: int):
-        super().__init__()
-        self.engine = engine
-        self.camera_index = camera_index
-        self.width = width
-        self.height = height
-        self.stop_event = threading.Event()
-        self._lock = threading.Lock()
-        self._embedding: Optional[np.ndarray] = None
-        self._character: Optional[CharacterProfile] = None
-        self._async_mode: bool = True
-        self._color_match: float = 0.30
-        self._mirror: bool = True
-        self._enhancer: str = "None"
-        self._enhance_strength: float = 0.70
-
-    def set_character(self, char: Optional[CharacterProfile]) -> None:
-        with self._lock:
-            self._character = char
-            self._embedding = char.embedding if char is not None else None
-
-    def set_embedding(self, emb: Optional[np.ndarray]) -> None:
-        with self._lock:
-            self._embedding = emb
-            if emb is None:
-                self._character = None
-
-    def set_options(
-        self,
-        async_mode: bool,
-        color_match: float,
-        mirror: bool,
-        enhancer: str = "None",
-        enhance_strength: float = 0.70,
-    ) -> None:
-        with self._lock:
-            self._async_mode = async_mode
-            self._color_match = color_match
-            self._mirror = mirror
-            self._enhancer = enhancer
-            self._enhance_strength = enhance_strength
-
-    def stop(self) -> None:
-        self.stop_event.set()
-
-    def run(self) -> None:
-        cap = cv2.VideoCapture(self.camera_index)
-        if not cap.isOpened():
-            self.error.emit(f"无法打开摄像头 Camera {self.camera_index}，请检查系统摄像头权限")
-            return
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
-        cap.set(cv2.CAP_PROP_FPS, 30)
-
-        settings = RenderSettings(
-            enhancer="None",
-            enhance_strength=0.70,
-            color_match=0.25,
-            temporal_smooth=True,
-            det_size=320,
-        )
-        smoother = TemporalKeypointSmoother(min_alpha=0.55, max_alpha=0.95)
-
-        # Background thread for async mode
-        swap_q: queue.Queue = queue.Queue(maxsize=1)
-        latest_swapped = [None]
-        swap_stop = threading.Event()
-
-        def _bg_swap():
-            while not swap_stop.is_set():
-                try:
-                    f, emb, char, cm, enh, enh_s = swap_q.get(timeout=0.05)
-                except queue.Empty:
-                    continue
-                if emb is None:
-                    latest_swapped[0] = None
-                    continue
-                settings.color_match = cm
-                settings.enhancer = enh
-                settings.enhance_strength = enh_s
-                try:
-                    latest_swapped[0] = self.engine.swap_frame(f, emb, settings, smoother=smoother, character=char)
-                except Exception:
-                    pass
-
-        bg_thread = threading.Thread(target=_bg_swap, daemon=True)
-        bg_thread.start()
-
-        t_prev = time.perf_counter()
-        cnt = 0
-        fps = 0.0
-        try:
-            while not self.stop_event.is_set():
-                ret, frame = cap.read()
-                if not ret or frame is None:
-                    time.sleep(0.01)
-                    continue
-                with self._lock:
-                    emb = self._embedding
-                    char = self._character
-                    async_mode = self._async_mode
-                    cm = self._color_match
-                    mirror = self._mirror
-                    enh = self._enhancer
-                    enh_s = self._enhance_strength
-                if mirror:
-                    frame = cv2.flip(frame, 1)
-
-                if emb is None:
-                    out = frame
-                    latest_swapped[0] = None
-                elif async_mode:
-                    try:
-                        if swap_q.full():
-                            swap_q.get_nowait()
-                        swap_q.put_nowait((frame.copy(), emb, char, cm, enh, enh_s))
-                    except Exception:
-                        pass
-                    out = latest_swapped[0] if latest_swapped[0] is not None else frame
-                else:
-                    settings.color_match = cm
-                    settings.enhancer = enh
-                    settings.enhance_strength = enh_s
-                    try:
-                        out = self.engine.swap_frame(frame, emb, settings, smoother=smoother, character=char)
-                    except Exception:
-                        out = frame
-
-                cnt += 1
-                now = time.perf_counter()
-                if now - t_prev >= 0.5:
-                    fps = cnt / (now - t_prev)
-                    cnt = 0
-                    t_prev = now
-                self.frameReady.emit(out, fps)
-        finally:
-            swap_stop.set()
-            bg_thread.join(timeout=2)
-            cap.release()
+class _CameraNames(QObject):
+    ready = Signal(object, object)
 
 
 class FaceCraftWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("换脸工坊 · FaceCraft Studio (Apple Silicon)")
-        self.resize(1220, 820)
-        self.setMinimumSize(1040, 720)
+        self.setWindowTitle("换脸工坊")
+        self.setMinimumSize(1180, 760)
+        if hasattr(Qt.WindowType, "ExpandedClientAreaHint"):
+            self.setWindowFlag(Qt.WindowType.ExpandedClientAreaHint, True)
+            self.setWindowFlag(Qt.WindowType.NoTitleBarBackgroundHint, True)
+            self.setAttribute(Qt.WidgetAttribute.WA_ContentsMarginsRespectsSafeArea, False)
 
+        self.prefs = store.load_settings()
         self.engine = FaceCraftEngine()
-        self.characters: Dict[str, CharacterProfile] = {}
-        self.char_order: List[str] = []
-        self.segments: List[TimelineSegment] = []
+        self.characters: Dict[str, CharacterProfile] = {
+            c.id: c for c in store.load_characters(list(self.prefs.get("order", [])))}
+        self.media: Optional[Media] = None
+        first = next(iter(self.characters), None)
+        self.segments: List[TimelineSegment] = [TimelineSegment(0.0, 0.0, first)]
+        self.rules: List[PersonRule] = []
+        self.result: Optional[PreviewResult] = None
+        self.output_dir = str(self.prefs.get("output_dir") or DEFAULT_OUTPUT_DIR)
+        self.last_output: Optional[str] = None
+        self.sample_path: Optional[str] = None
+        self.render: Optional[RenderWorker] = None
+        self.render_is_sample = False
+        self.camera: Optional[CameraWorker] = None
+        self.camera_indices: List[int] = []
+        self.look = "natural"
+        self.recording_path = ""
+        self._live_count = 0
+        self._live_note = ""
+        self._new_media = False
+        self._token = 0
+        self._threads: List = []
 
-        self.target_path: Optional[str] = None
-        self.target_is_image: bool = False
-        self.video_info: Dict[str, float] = {}
-        self.current_raw_frame: Optional[np.ndarray] = None
-        self.current_swapped_frame: Optional[np.ndarray] = None
-        self.output_dir: str = DEFAULT_OUTPUT_DIR
-        self.last_output_path: Optional[str] = None
+        self.worker = StudioWorker(self.engine)
+        self.worker.frameReady.connect(self._on_frame)
+        self.worker.previewReady.connect(self._on_preview)
+        self.worker.photosReady.connect(self._on_photos)
+        self.worker.looksReady.connect(lambda pictures: self.preset.set_pictures(pictures))
+        self.worker.failed.connect(self._on_worker_failed)
+        self.worker.start()
 
-        self.render_worker: Optional[_RenderWorker] = None
-        self.webcam_worker: Optional[_WebcamWorker] = None
+        self._preview_timer = QTimer(self, singleShot=True, interval=90)
+        self._preview_timer.timeout.connect(lambda: self._request_preview(True))
+        self._save_timer = QTimer(self, singleShot=True, interval=600)
+        self._save_timer.timeout.connect(self._save_prefs)
+
+        self.player = QMediaPlayer(self)
+        self.audio = QAudioOutput(self)
+        self.sink = QVideoSink(self)
+        self.player.setAudioOutput(self.audio)
+        self.player.setVideoSink(self.sink)
+        self.sink.videoFrameChanged.connect(self._on_movie_frame)
+        self.player.mediaStatusChanged.connect(self._on_player_status)
+        self.player.positionChanged.connect(self._on_player_position)
+        self._playing_source = False
+        self._start_at = 0
+
+        self.voice_player = QMediaPlayer(self)
+        self.voice_audio = QAudioOutput(self)
+        self.voice_player.setAudioOutput(self.voice_audio)
 
         self._build_ui()
-        self._apply_preset("balanced")
+        self._restore_look()
+        self._show_recent()
+        self._refresh_characters()
+        self._refresh_timeline()
+        self._refresh_actions()
+        self._show_play_state()
+        self._shortcuts()
+        QApplication.instance().installEventFilter(self)
+        QApplication.styleHints().colorSchemeChanged.connect(lambda _s: self._retheme())
+        size = self.prefs.get("window") or [1400, 900]
+        self.resize(int(size[0]), int(size[1]))
 
-    def _card(self, title: str) -> tuple[QFrame, QVBoxLayout]:
-        frame = QFrame()
-        frame.setObjectName("card")
-        lay = QVBoxLayout(frame)
-        lay.setContentsMargins(14, 12, 14, 12)
-        lay.setSpacing(8)
-        lbl = QLabel(title)
-        lbl.setObjectName("cardTitle")
-        lay.addWidget(lbl)
-        return frame, lay
+    # ── Layout ───────────────────────────────────────────────────────────
 
     def _build_ui(self) -> None:
-        central = QWidget()
-        self.setCentralWidget(central)
-        root = QVBoxLayout(central)
-        root.setContentsMargins(14, 12, 14, 12)
-        root.setSpacing(10)
+        self.backdrop = root = Backdrop()
+        root.setAttribute(Qt.WidgetAttribute.WA_ContentsMarginsRespectsSafeArea, False)
+        self.setCentralWidget(root)
+        page = QVBoxLayout(root)
+        page.setContentsMargins(14, 3, 14, 14)
+        page.setSpacing(10)
+        page.addLayout(self._build_top())
+        row = QHBoxLayout()
+        row.setSpacing(14)
+        row.addWidget(self._build_sidebar())
+        self.home = HomePage()
+        self.home.fileDropped.connect(self._open_media)
+        self.home.openRequested.connect(self._pick_media)
+        self.home.cameraRequested.connect(lambda: (self.mode.select("camera"), self._on_mode("camera")))
+        self.work = self._build_studio()
+        self.centre = QStackedWidget()
+        for widget in (self.work, self._build_camera(), self.home):
+            self.centre.addWidget(widget)
+        self.centre.setCurrentWidget(self.home)
+        row.addWidget(self.centre, 1)
+        row.addWidget(self._build_inspector())
+        page.addLayout(row, 1)
 
-        # Header
-        hdr = QHBoxLayout()
-        title = QLabel("换脸工坊 · FaceCraft Studio")
-        title.setStyleSheet("font-size: 18px; font-weight: 800; color: #f8fafc;")
-        sub = QLabel("Apple Silicon GPU 加速 · 多图高还原融合 · 一段口播分镜多人一遍出片")
-        sub.setObjectName("muted")
-        hdr.addWidget(title)
-        hdr.addSpacing(12)
-        hdr.addWidget(sub)
-        hdr.addStretch(1)
-        root.addLayout(hdr)
+    def _build_top(self) -> QHBoxLayout:
+        top = QHBoxLayout()
+        top.setContentsMargins(78, 0, 0, 0)  # room for the window buttons
+        left = QWidget()
+        names = QHBoxLayout(left)
+        names.setContentsMargins(0, 0, 0, 0)
+        names.setSpacing(10)
+        brand = QLabel("换脸工坊")
+        brand.setObjectName("brand")
+        self.lbl_media = QLabel("")
+        self.lbl_media.setObjectName("title")
+        self.lbl_detail = QLabel("")
+        self.lbl_detail.setObjectName("muted")
+        for label in (brand, self.lbl_media, self.lbl_detail):
+            names.addWidget(label)
+        names.addStretch(1)
+        self.mode = Segmented([("studio", "视频 / 图片", "给视频或图片换脸"), ("camera", "摄像头", "实时预览、拍照、录一段")])
+        self.mode.select("studio")
+        self.mode.changed.connect(self._on_mode)
+        right = QWidget()
+        actions = QHBoxLayout(right)
+        actions.setContentsMargins(0, 0, 0, 0)
+        actions.addStretch(1)
+        self.btn_open = QPushButton("换素材")
+        self.btn_open.setIcon(theme.icon("film"))
+        self.btn_open.setProperty("iconName", "film")
+        self.btn_open.setProperty("iconTint", "text")
+        self.btn_open.clicked.connect(self._pick_media)
+        actions.addWidget(self.btn_open)
+        top.addWidget(left, 1)
+        top.addWidget(self.mode)
+        top.addWidget(right, 1)
+        top.setSpacing(12)
+        right.setMinimumWidth(76)
+        return top
 
-        self.tabs = QTabWidget()
-        root.addWidget(self.tabs, 1)
+    @staticmethod
+    def _panel(width: int):
+        panel = QFrame()
+        panel.setObjectName("panel")
+        panel.setFixedWidth(width)
+        box = QVBoxLayout(panel)
+        box.setContentsMargins(15, 14, 15, 15)
+        box.setSpacing(10)
+        return panel, box
 
-        self.tabs.addTab(self._build_studio_tab(), "🎬 视频 / 图片换脸（出片推荐）")
-        self.tabs.addTab(self._build_webcam_tab(), "📷 实时摄像头预览")
+    def _build_sidebar(self) -> QWidget:
+        panel, box = self._panel(272)
+        head = QHBoxLayout()
+        head.addWidget(section_label("换成谁"))
+        head.addStretch(1)
+        self.lbl_count = QLabel("")
+        self.lbl_count.setObjectName("muted")
+        head.addWidget(self.lbl_count)
+        box.addLayout(head)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        inner = QWidget()
+        column = QVBoxLayout(inner)
+        column.setContentsMargins(0, 0, 0, 0)
+        holder, self.wall = tile_grid()
+        column.addWidget(holder)
+        column.addStretch(1)
+        scroll.setWidget(inner)
+        box.addWidget(scroll, 1)
+        self.detail = CharacterDetail(fc_voice.available())
+        self.detail.addPhotos.connect(self._pick_more_photos)
+        self.detail.voiceMenu.connect(self._on_voice_menu)
+        self.detail.hear.connect(lambda cid: self._hear(self.characters[cid].voice_path))
+        self.detail.more.connect(self._on_card_menu)
+        box.addWidget(self.detail)
+        return panel
 
-    # ── Tab 1: Creator Video/Image Studio ────────────────────────────────
+    @staticmethod
+    def _float_bar(buttons) -> QFrame:
+        bar = QFrame()
+        bar.setObjectName("floatbar")
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(5, 4, 5, 4)
+        row.setSpacing(2)
+        for button in buttons:
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            row.addWidget(button)
+        return bar
 
-    def _build_studio_tab(self) -> QWidget:
+    def _build_studio(self) -> QWidget:
         page = QWidget()
-        main_lay = QHBoxLayout(page)
-        main_lay.setContentsMargins(10, 10, 10, 10)
-        main_lay.setSpacing(12)
+        box = QVBoxLayout(page)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(8)
 
-        # Left sidebar (380px): Characters + Quality settings
-        left = QVBoxLayout()
-        left.setSpacing(10)
+        self.stage = Stage()
+        self.stage.fileDropped.connect(self._open_media)
+        self.stage.openRequested.connect(self._pick_media)
+        self.stage.faceClicked.connect(self._on_face_clicked)
+        self.stage.stopPlayback.connect(self._stop_movie)
+        self.btn_original = QPushButton("按住看原片")
+        self.btn_original.setToolTip("也可以按住 X 键")
+        self.btn_original.pressed.connect(lambda: self._show_original(True))
+        self.btn_original.released.connect(lambda: self._show_original(False))
+        self.btn_compare = QPushButton("左右对比")
+        self.btn_compare.setToolTip("中间的线可以拖（C）")
+        self.btn_compare.setCheckable(True)
+        self.btn_compare.toggled.connect(self._on_compare)
+        self.btn_zoom = QPushButton("放大看脸")
+        self.btn_zoom.setToolTip("Z")
+        self.btn_zoom.setCheckable(True)
+        self.btn_zoom.toggled.connect(self._on_zoom)
+        self.stage.set_toolbar(self._float_bar((self.btn_original, self.btn_compare, self.btn_zoom)))
+        box.addWidget(self.stage, 1)
 
-        # Card 1: Character library
-        c_char, l_char = self._card("① 角色库（我想变成谁）")
-        hint = QLabel("支持添加多个角色（分镜切脸用）；同一角色可加多张不同角度照片提升还原度")
-        hint.setObjectName("muted")
-        hint.setWordWrap(True)
-        l_char.addWidget(hint)
+        self.message = QLabel("")
+        self.message.setObjectName("muted")
+        self.btn_clear_rules = QPushButton("取消按人指定")
+        self.btn_clear_rules.setObjectName("link")
+        self.btn_clear_rules.clicked.connect(self._clear_rules)
+        line = QHBoxLayout()
+        line.setContentsMargins(10, 0, 10, 0)
+        line.addWidget(self.message, 1)
+        line.addWidget(self.btn_clear_rules)
+        box.addLayout(line)
 
-        self.list_chars = QListWidget()
-        self.list_chars.setMinimumHeight(145)
-        self.list_chars.currentRowChanged.connect(self._on_char_selected)
-        l_char.addWidget(self.list_chars)
+        self.transport = QFrame()
+        self.transport.setObjectName("panel")
+        controls = QVBoxLayout(self.transport)
+        controls.setContentsMargins(10, 10, 10, 10)
+        controls.setSpacing(8)
+        bar = QHBoxLayout()
+        bar.setContentsMargins(5, 0, 5, 0)
+        bar.setSpacing(6)
+        self.btn_play_source = QPushButton()
+        self.btn_play_source.setObjectName("play")
+        self.btn_play_source.setFixedSize(38, 38)
+        self.btn_play_source.setToolTip("播放原片（空格）")
+        self.btn_play_source.setAccessibleName("播放原片")
+        self.btn_play_source.clicked.connect(self._toggle_source)
+        self.btn_prev = icon_button("prev", "上一帧（←，按住 Shift 跳 1 秒）", on_click=lambda: self._step(-1))
+        self.btn_next = icon_button("next", "下一帧（→，按住 Shift 跳 1 秒）", on_click=lambda: self._step(1))
+        self.lbl_time = QLabel("00:00.0")
+        self.lbl_time.setObjectName("clock")
+        self.lbl_total = QLabel("")
+        self.lbl_total.setObjectName("muted")
+        self.btn_split = QPushButton("从这里换人")
+        self.btn_split.setIcon(theme.icon("cut"))
+        self.btn_split.setProperty("iconName", "cut")
+        self.btn_split.setProperty("iconTint", "text")
+        self.btn_split.setToolTip("在当前位置切一刀，再点左边的角色，后面这段就换成 TA（S）")
+        self.btn_split.clicked.connect(self._split_here)
+        self.btn_sample = QPushButton(f"试看换好的 {SAMPLE_SECONDS:.0f} 秒")
+        self.btn_sample.setToolTip("从当前位置渲染一小段并播放，满意了再导出整片")
+        self.btn_sample.clicked.connect(self._render_sample)
+        for widget in (self.btn_play_source, self.btn_prev, self.btn_next, self.lbl_time, self.lbl_total):
+            bar.addWidget(widget)
+        bar.addStretch(1)
+        bar.addWidget(self.btn_split)
+        bar.addWidget(self.btn_sample)
+        controls.addLayout(bar)
+        self.timeline = Timeline()
+        self.timeline.scrubbed.connect(self._on_scrub)
+        self.timeline.released.connect(lambda sec: self._seek(sec))
+        self.timeline.segmentMoved.connect(self._on_segment_moved)
+        self.timeline.segmentMenu.connect(self._on_segment_menu)
+        controls.addWidget(self.timeline)
+        box.addWidget(self.transport)
+        return page
 
-        char_btns = QHBoxLayout()
-        btn_add_char = QPushButton("+ 添加角色")
-        btn_add_char.clicked.connect(lambda: self._on_add_character(False))
-        btn_add_photo = QPushButton("+ 加参考图")
-        btn_add_photo.setObjectName("secondary")
-        btn_add_photo.setToolTip("给选中的角色追加不同角度的照片，融合特征让转头更像")
-        btn_add_photo.clicked.connect(self._on_add_ref_photo)
-        btn_del_char = QPushButton("删除")
-        btn_del_char.setObjectName("secondary")
-        btn_del_char.clicked.connect(self._on_delete_character)
-        char_btns.addWidget(btn_add_char)
-        char_btns.addWidget(btn_add_photo)
-        char_btns.addWidget(btn_del_char)
-        l_char.addLayout(char_btns)
-        left.addWidget(c_char)
+    def _build_camera(self) -> QWidget:
+        page = QWidget()
+        box = QVBoxLayout(page)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(8)
+        self.live = Stage()
+        self.live.setAcceptDrops(False)
+        self.live.empty_title, self.live.empty_hint = "点一下，打开摄像头", "画面只在这台 Mac 上处理"
+        self.live.openRequested.connect(self._toggle_camera)
+        self.btn_snap = QPushButton("拍一张")
+        self.btn_snap.setToolTip("按最高画质单独算一张，比预览清楚")
+        self.btn_snap.clicked.connect(self._snap)
+        self.btn_record = QPushButton("录一段")
+        self.btn_record.setToolTip("录下摄像头原片和麦克风，停下后用高画质换脸导出")
+        self.btn_record.clicked.connect(self._toggle_recording)
+        self.btn_camera = QPushButton("关闭摄像头")
+        self.btn_camera.clicked.connect(self._toggle_camera)
+        self.live_bar = self._float_bar((self.btn_snap, self.btn_record, self.btn_camera))
+        self.live.set_toolbar(self.live_bar)
+        self.live_bar.hide()
+        box.addWidget(self.live, 1)
+        self.lbl_live = QLabel("")
+        self.lbl_live.setObjectName("muted")
+        self.lbl_live.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        box.addWidget(self.lbl_live)
+        return page
 
-        # Card 2: Quality & Likeness controls
-        c_set, l_set = self._card("② 画质与还原度调节")
-        preset_row = QHBoxLayout()
-        b_bal = QPushButton("高还原·推荐")
-        b_bal.setObjectName("preset")
-        b_bal.clicked.connect(lambda: self._apply_preset("balanced"))
-        b_hq = QPushButton("极致高清")
-        b_hq.setObjectName("preset")
-        b_hq.clicked.connect(lambda: self._apply_preset("hq"))
-        b_fast = QPushButton("极速模式")
-        b_fast.setObjectName("preset")
-        b_fast.clicked.connect(lambda: self._apply_preset("fast"))
-        preset_row.addWidget(b_bal)
-        preset_row.addWidget(b_hq)
-        preset_row.addWidget(b_fast)
-        l_set.addLayout(preset_row)
+    def _build_inspector(self) -> QWidget:
+        panel, box = self._panel(306)
+        self.inspector = QStackedWidget()
+        self.inspector.addWidget(self._build_look_page())
+        self.inspector.addWidget(self._build_live_page())
+        box.addWidget(self.inspector, 1)
+        box.addWidget(self._build_export())
+        self._show_output_dir()
+        return panel
 
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(8)
-        grid.setVerticalSpacing(7)
+    def _build_look_page(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        inner = QWidget()
+        box = QVBoxLayout(inner)
+        box.setContentsMargins(0, 0, 2, 0)
+        box.setSpacing(10)
+        box.addWidget(section_label("脸部特写"))
+        self.closeup = CloseUp()
+        box.addWidget(self.closeup)
+        box.addSpacing(2)
+        box.addWidget(section_label("效果"))
+        self.preset = LookPicker(LOOKS)
+        self.preset.changed.connect(self._apply_preset)
+        box.addWidget(self.preset)
+        self.s_clarity = LabeledSlider("再清楚一点", 0, "往上加会更清楚，也更像修过的皮肤，导出会慢一倍左右")
+        self.s_color = LabeledSlider("贴合原片光线", 35, "让新脸的肤色和明暗跟着原片走")
+        for slider in (self.s_clarity, self.s_color):
+            slider.changed.connect(self._on_look_changed)
+            box.addWidget(slider)
 
-        grid.addWidget(QLabel("高清修复模型"), 0, 0)
+        self.btn_more = QPushButton("更多调节")
+        self.btn_more.setObjectName("link")
+        self.btn_more.setCheckable(True)
+        self.btn_more.toggled.connect(self._on_more)
+        self.more = QWidget()
+        more = QVBoxLayout(self.more)
+        more.setContentsMargins(0, 0, 0, 0)
+        more.setSpacing(8)
+        self.s_mouth = LabeledSlider("保留原来的嘴", 0, "说话时嘴有点糊，就拉到 15–25")
+        self.s_sharp = LabeledSlider("锐化", 0, "轻微加一点就够")
         self.cb_enhancer = QComboBox()
-        self.cb_enhancer.addItems(self.engine.available_enhancers())
-        self.cb_enhancer.currentIndexChanged.connect(lambda _: self._refresh_preview())
-        grid.addWidget(self.cb_enhancer, 0, 1, 1, 2)
-
-        self.s_enh, self.lbl_enh = self._add_slider_row(grid, 1, "清晰度融合", 0, 100, 72, "%",
-                                                        "70% 左右最平衡：既高清又不改变原图五官神态")
-        self.s_color, self.lbl_color = self._add_slider_row(grid, 2, "肤色光照匹配", 0, 100, 35, "%",
-                                                            "让换上的脸自动贴合原视频的光线和肤色")
-        self.s_mouth, self.lbl_mouth = self._add_slider_row(grid, 3, "保留原嘴型", 0, 100, 0, "%",
-                                                            "口播说话多时可拉到 15–25% 防止糊嘴")
-        self.s_sharp, self.lbl_sharp = self._add_slider_row(grid, 4, "细节锐化", 0, 100, 0, "%",
-                                                            "轻度增强五官锐度")
-        for s in (self.s_enh, self.s_color, self.s_mouth, self.s_sharp):
-            s.sliderReleased.connect(self._refresh_preview)
-        l_set.addLayout(grid)
-
-        self.chk_smooth = QCheckBox("人脸防抖平滑（减少视频帧间微抖）")
-        self.chk_smooth.setChecked(True)
-        self.chk_cap30 = QCheckBox("自动 30fps 导出（60fps 素材耗时减半，推荐）")
-        self.chk_cap30.setChecked(True)
-        self.chk_audio = QCheckBox("保留原视频声音")
-        self.chk_audio.setChecked(True)
-        l_set.addWidget(self.chk_smooth)
-        l_set.addWidget(self.chk_cap30)
-        l_set.addWidget(self.chk_audio)
-        left.addWidget(c_set, 1)
-
-        left_widget = QWidget()
-        left_widget.setLayout(left)
-        left_widget.setFixedWidth(385)
-        main_lay.addWidget(left_widget)
-
-        # Right stage: Preview + Multi-face Timeline + Export
-        right = QVBoxLayout()
-        right.setSpacing(10)
-
-        # Card 3: Source media & Preview
-        c_prev, l_prev = self._card("③ 素材与实时效果预览（渲染前先看效果）")
-        top_bar = QHBoxLayout()
-        self.btn_pick_target = QPushButton("选择视频或图片")
-        self.btn_pick_target.clicked.connect(self._on_pick_target)
-        self.lbl_target_info = QLabel("尚未选择素材")
-        self.lbl_target_info.setObjectName("muted")
-        self.btn_refresh_prev = QPushButton("刷新预览")
-        self.btn_refresh_prev.setObjectName("secondary")
-        self.btn_refresh_prev.clicked.connect(self._refresh_preview)
-        self.btn_compare = QPushButton("按住对比原图")
-        self.btn_compare.setObjectName("secondary")
-        self.btn_compare.pressed.connect(self._show_original_preview)
-        self.btn_compare.released.connect(self._show_swapped_preview)
-        top_bar.addWidget(self.btn_pick_target)
-        top_bar.addWidget(self.lbl_target_info, 1)
-        top_bar.addWidget(self.btn_refresh_prev)
-        top_bar.addWidget(self.btn_compare)
-        l_prev.addLayout(top_bar)
-
-        self.preview_label = QLabel("先在左侧添加角色照片，再点上方「选择视频或图片」")
-        self.preview_label.setObjectName("previewBox")
-        self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview_label.setMinimumHeight(290)
-        self.preview_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        l_prev.addWidget(self.preview_label, 1)
-
-        scrub_row = QHBoxLayout()
-        self.lbl_cur_time = QLabel("00:00.0")
-        self.s_timeline = QSlider(Qt.Orientation.Horizontal)
-        self.s_timeline.setRange(0, 0)
-        self.s_timeline.setEnabled(False)
-        self.s_timeline.sliderReleased.connect(self._on_scrub_released)
-        self.s_timeline.valueChanged.connect(self._on_scrub_moved)
-        self.lbl_tot_time = QLabel("00:00.0")
-        scrub_row.addWidget(self.lbl_cur_time)
-        scrub_row.addWidget(self.s_timeline, 1)
-        scrub_row.addWidget(self.lbl_tot_time)
-        l_prev.addLayout(scrub_row)
-        right.addWidget(c_prev, 3)
-
-        # Card 4: Multi-character timeline segments
-        c_tl, l_tl = self._card("④ 分镜换脸时间轴（可选：一段口播换多人，一遍出片）")
-        tl_bar = QHBoxLayout()
-        self.cb_seg_char = QComboBox()
-        self.cb_seg_char.addItem("原脸（不换脸）", None)
-        btn_add_seg = QPushButton("+ 从当前时间点切入该角色")
-        btn_add_seg.clicked.connect(self._on_add_segment)
-        btn_del_seg = QPushButton("删除选中")
-        btn_del_seg.setObjectName("secondary")
-        btn_del_seg.clicked.connect(self._on_delete_segment)
-        btn_clear_seg = QPushButton("清空（全程单人）")
-        btn_clear_seg.setObjectName("secondary")
-        btn_clear_seg.clicked.connect(self._on_clear_segments)
-        tl_bar.addWidget(self.cb_seg_char, 1)
-        tl_bar.addWidget(btn_add_seg)
-        tl_bar.addWidget(btn_del_seg)
-        tl_bar.addWidget(btn_clear_seg)
-        l_tl.addLayout(tl_bar)
-
-        self.list_segments = QListWidget()
-        self.list_segments.setMaximumHeight(95)
-        l_tl.addWidget(self.list_segments)
-        right.addWidget(c_tl)
-
-        # Card 5: Export
-        c_exp, l_exp = self._card("⑤ 导出成片")
-        dir_row = QHBoxLayout()
-        self.lbl_out_dir = QLabel(f"保存位置：{self.output_dir}")
-        self.lbl_out_dir.setObjectName("muted")
-        btn_chg_dir = QPushButton("更改目录")
-        btn_chg_dir.setObjectName("secondary")
-        btn_chg_dir.clicked.connect(self._on_change_out_dir)
-        dir_row.addWidget(self.lbl_out_dir, 1)
-        dir_row.addWidget(btn_chg_dir)
-        l_exp.addLayout(dir_row)
-
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setRange(0, 100)
-        self.progress_bar.setValue(0)
-        l_exp.addWidget(self.progress_bar)
-
-        self.lbl_status = QLabel("就绪")
-        self.lbl_status.setObjectName("muted")
-        l_exp.addWidget(self.lbl_status)
-
-        act_row = QHBoxLayout()
-        self.btn_render = QPushButton("开始渲染导出")
-        self.btn_render.setMinimumHeight(38)
-        self.btn_render.clicked.connect(self._on_start_render)
-        self.btn_cancel = QPushButton("取消")
-        self.btn_cancel.setObjectName("danger")
-        self.btn_cancel.setMinimumHeight(38)
-        self.btn_cancel.setEnabled(False)
-        self.btn_cancel.clicked.connect(self._on_cancel_render)
-        self.btn_reveal = QPushButton("在访达中显示")
-        self.btn_reveal.setObjectName("success")
-        self.btn_reveal.setMinimumHeight(38)
-        self.btn_reveal.setEnabled(False)
-        self.btn_reveal.clicked.connect(self._on_reveal_output)
-        self.btn_play = QPushButton("立即播放")
-        self.btn_play.setObjectName("secondary")
-        self.btn_play.setMinimumHeight(38)
-        self.btn_play.setEnabled(False)
-        self.btn_play.clicked.connect(self._on_play_output)
-        act_row.addWidget(self.btn_render, 2)
-        act_row.addWidget(self.btn_cancel, 1)
-        act_row.addWidget(self.btn_reveal, 1)
-        act_row.addWidget(self.btn_play, 1)
-        l_exp.addLayout(act_row)
-        right.addWidget(c_exp)
-
-        main_lay.addLayout(right, 1)
-        return page
-
-    def _add_slider_row(self, grid: QGridLayout, row: int, label: str, lo: int, hi: int, val: int, unit: str, tip: str):
-        lbl = QLabel(label)
-        lbl.setToolTip(tip)
-        s = QSlider(Qt.Orientation.Horizontal)
-        s.setRange(lo, hi)
-        s.setValue(val)
-        s.setToolTip(tip)
-        v_lbl = QLabel(f"{val}{unit}")
-        v_lbl.setFixedWidth(40)
-        v_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        s.valueChanged.connect(lambda v, l=v_lbl, u=unit: l.setText(f"{v}{u}"))
-        grid.addWidget(lbl, row, 0)
-        grid.addWidget(s, row, 1)
-        grid.addWidget(v_lbl, row, 2)
-        return s, v_lbl
-
-    # ── Tab 2: Live Webcam ───────────────────────────────────────────────
-
-    def _build_webcam_tab(self) -> QWidget:
-        page = QWidget()
-        lay = QVBoxLayout(page)
-        lay.setContentsMargins(12, 12, 12, 12)
-        lay.setSpacing(10)
-
-        # Row 1: Camera, Character selector, Add Character, Toggle
-        bar1 = QHBoxLayout()
-        bar1.addWidget(QLabel("摄像头："))
-        self.cam_indices, self.cam_names = list_macos_cameras()
-        self.cb_cam = QComboBox()
-        self.cb_cam.addItems(self.cam_names)
-        bar1.addWidget(self.cb_cam, 1)
-
-        bar1.addWidget(QLabel("实时切脸："))
-        self.cb_live_char = QComboBox()
-        self.cb_live_char.addItem("原脸（不换脸）", None)
-        self.cb_live_char.currentIndexChanged.connect(self._on_live_char_changed)
-        bar1.addWidget(self.cb_live_char, 1)
-
-        btn_live_add_char = QPushButton("+ 添加角色")
-        btn_live_add_char.setObjectName("secondary")
-        btn_live_add_char.setToolTip("直接添加人脸照片并立即切换到该角色（与左侧角色库同步）")
-        btn_live_add_char.clicked.connect(lambda: self._on_add_character(True))
-        bar1.addWidget(btn_live_add_char)
-
-        self.btn_cam_toggle = QPushButton("开启摄像头")
-        self.btn_cam_toggle.clicked.connect(self._on_toggle_webcam)
-        bar1.addWidget(self.btn_cam_toggle)
-        lay.addLayout(bar1)
-
-        # Row 2: Live clarity / enhancer + blend strength + async/mirror
-        bar2 = QHBoxLayout()
-        bar2.addWidget(QLabel("清晰度："))
-        self.cb_live_enhancer = QComboBox()
-        enh_labels = {
-            "None": "流畅（关闭修复）",
-            "GPEN-512": "高清（GPEN-512）",
-            "GFPGAN-1024": "极致（GFPGAN-1024）",
-        }
         for key in self.engine.available_enhancers():
-            self.cb_live_enhancer.addItem(enh_labels.get(key, key), key)
-        self.cb_live_enhancer.setToolTip("开启高清修复可显著提升画质，但会降低实时帧率")
-        self.cb_live_enhancer.currentIndexChanged.connect(self._sync_live_options)
-        bar2.addWidget(self.cb_live_enhancer)
+            if key != "None":
+                self.cb_enhancer.addItem(ENHANCER_LABELS.get(key, key), key)
+        self._set_enhancer(SMOOTHERS)
+        self.cb_enhancer.currentIndexChanged.connect(self._on_look_changed)
+        self.chk_smooth = Switch("稳住脸，防抖动")
+        self.chk_cap = Switch("60 帧素材按 30 帧导出")
+        self.chk_audio = Switch("保留声音")
+        for slider in (self.s_mouth, self.s_sharp):
+            slider.changed.connect(self._on_look_changed)
+            more.addWidget(slider)
+        more.addWidget(QLabel("「再清楚一点」用哪个模型"))
+        more.addWidget(self.cb_enhancer)
+        for check in (self.chk_smooth, self.chk_cap, self.chk_audio):
+            check.setChecked(True)
+            check.toggled.connect(self._on_voice_toggled)
+            more.addWidget(check)
+        self.more.hide()
 
-        bar2.addSpacing(8)
-        bar2.addWidget(QLabel("修复融合："))
-        self.s_live_enh = QSlider(Qt.Orientation.Horizontal)
-        self.s_live_enh.setRange(0, 100)
-        self.s_live_enh.setValue(70)
-        self.s_live_enh.setFixedWidth(130)
-        self.s_live_enh.setEnabled(False)
-        self.s_live_enh.setToolTip("70% 左右最平衡：清晰同时保留原图神态")
-        self.lbl_live_enh = QLabel("70%")
-        self.lbl_live_enh.setFixedWidth(36)
-        self.s_live_enh.valueChanged.connect(self._on_live_enh_changed)
-        bar2.addWidget(self.s_live_enh)
-        bar2.addWidget(self.lbl_live_enh)
+        self.voice_box = QFrame()
+        self.voice_box.setObjectName("inset")
+        voice = QVBoxLayout(self.voice_box)
+        voice.setContentsMargins(12, 9, 12, 9)
+        voice.setSpacing(4)
+        self.chk_voice = Switch("声音也换成 TA 的")
+        self.chk_voice.setChecked(True)
+        self.chk_voice.toggled.connect(self._on_voice_toggled)
+        voice.addWidget(self.chk_voice)
+        self.lbl_voice = QLabel("")
+        self.lbl_voice.setObjectName("muted")
+        self.lbl_voice.setWordWrap(True)
+        voice.addWidget(self.lbl_voice)
+        self.voice_box.setVisible(fc_voice.available())
+        box.addWidget(self.voice_box)
+        box.addWidget(self.btn_more)
+        box.addWidget(self.more)
+        box.addStretch(1)
+        scroll.setWidget(inner)
+        return scroll
 
-        bar2.addStretch(1)
-        self.chk_live_async = QCheckBox("流畅优先（异步）")
-        self.chk_live_async.setChecked(True)
-        self.chk_live_async.setToolTip("勾选：画面流畅但晃动略滞后；取消：五官紧贴但帧率较低")
-        self.chk_live_async.toggled.connect(self._sync_live_options)
-        bar2.addWidget(self.chk_live_async)
-
-        self.chk_live_mirror = QCheckBox("镜像")
-        self.chk_live_mirror.setChecked(True)
-        self.chk_live_mirror.toggled.connect(self._sync_live_options)
-        bar2.addWidget(self.chk_live_mirror)
-        lay.addLayout(bar2)
-
-        self.live_preview = QLabel("点击右上角「开启摄像头」开始实时预览，过程中可随时添加或切换角色、调节清晰度")
-        self.live_preview.setObjectName("previewBox")
-        self.live_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.live_preview.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        lay.addWidget(self.live_preview, 1)
-
-        self.lbl_live_fps = QLabel("未启动")
-        self.lbl_live_fps.setObjectName("muted")
-        lay.addWidget(self.lbl_live_fps)
+    def _build_live_page(self) -> QWidget:
+        page = QWidget()
+        box = QVBoxLayout(page)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(10)
+        box.addWidget(section_label("实时画质"))
+        self.live_look = Segmented([("smooth", "流畅", "一秒二十多帧，推荐"), ("fine", "清晰", "更清楚，但一秒只有几帧")])
+        self.live_look.select("smooth")
+        self.live_look.changed.connect(lambda _k: self._configure_camera())
+        box.addWidget(self.live_look)
+        self.s_live_color = LabeledSlider("贴合现场光线", 35, "让新脸的肤色和明暗跟着现场走")
+        self.s_live_color.changed.connect(self._configure_camera)
+        box.addWidget(self.s_live_color)
+        box.addSpacing(4)
+        box.addWidget(section_label("摄像头"))
+        self.cb_camera = QComboBox()
+        box.addWidget(self.cb_camera)
+        self.chk_mirror = Switch("像照镜子一样左右翻转")
+        self.chk_mirror.setChecked(True)
+        self.chk_mirror.toggled.connect(self._configure_camera)
+        box.addWidget(self.chk_mirror)
+        box.addSpacing(6)
+        note = QFrame()
+        note.setObjectName("inset")
+        inside = QVBoxLayout(note)
+        inside.setContentsMargins(13, 11, 13, 12)
+        inside.setSpacing(5)
+        inside.addWidget(section_label("想要高画质，就录一段"))
+        text = QLabel("预览要跟得上你的动作，画质只能到这里。点「录一段」，停下后会自动打开这段，"
+                      "再用「自然」或「精修」导出，声音也能一起换。")
+        text.setObjectName("muted")
+        text.setWordWrap(True)
+        inside.addWidget(text)
+        box.addWidget(note)
+        box.addStretch(1)
         return page
 
-    # ── Settings & Presets ───────────────────────────────────────────────
+    def _build_export(self) -> QWidget:
+        self.export_box = QWidget()
+        export = QVBoxLayout(self.export_box)
+        export.setContentsMargins(0, 0, 0, 0)
+        export.setSpacing(8)
+        export.addWidget(rule())
+        self.progress = QProgressBar()
+        self.progress.setTextVisible(False)
+        self.progress.hide()
+        export.addWidget(self.progress)
+        self.lbl_progress = QLabel("")
+        self.lbl_progress.setObjectName("muted")
+        self.lbl_progress.setWordWrap(True)
+        self.lbl_progress.hide()
+        export.addWidget(self.lbl_progress)
+        self.done_row = QWidget()
+        done = QHBoxLayout(self.done_row)
+        done.setContentsMargins(0, 0, 0, 0)
+        self.btn_play = QPushButton("播放成片")
+        self.btn_play.clicked.connect(lambda: self._play(self.last_output, loop=False))
+        self.btn_reveal = QPushButton("在访达中显示")
+        self.btn_reveal.clicked.connect(lambda: self.last_output and subprocess.Popen(["open", "-R", self.last_output]))
+        done.addWidget(self.btn_play)
+        done.addWidget(self.btn_reveal)
+        self.done_row.hide()
+        export.addWidget(self.done_row)
+        self.btn_export = QPushButton("导出成片")
+        self.btn_export.setObjectName("primary")
+        self.btn_export.setToolTip("⌘E")
+        self.btn_export.clicked.connect(self._on_export_clicked)
+        export.addWidget(self.btn_export)
+        self.btn_dir = QPushButton()
+        self.btn_dir.setObjectName("link")
+        self.btn_dir.clicked.connect(self._pick_output_dir)
+        export.addWidget(self.btn_dir)
+        return self.export_box
 
-    def _apply_preset(self, mode: str) -> None:
-        avail = [self.cb_enhancer.itemText(i) for i in range(self.cb_enhancer.count())]
-        if mode == "balanced":
-            if "GPEN-512" in avail:
-                self.cb_enhancer.setCurrentText("GPEN-512")
-            elif "GFPGAN-1024" in avail:
-                self.cb_enhancer.setCurrentText("GFPGAN-1024")
-            self.s_enh.setValue(72)
-            self.s_color.setValue(35)
-            self.s_mouth.setValue(0)
-            self.s_sharp.setValue(0)
-            self.chk_smooth.setChecked(True)
-            self.chk_cap30.setChecked(True)
-        elif mode == "hq":
-            if "GFPGAN-1024" in avail:
-                self.cb_enhancer.setCurrentText("GFPGAN-1024")
-            elif "GPEN-512" in avail:
-                self.cb_enhancer.setCurrentText("GPEN-512")
-            self.s_enh.setValue(78)
-            self.s_color.setValue(35)
-            self.s_sharp.setValue(10)
-            self.chk_smooth.setChecked(True)
-        elif mode == "fast":
-            self.cb_enhancer.setCurrentText("None")
-            self.s_enh.setValue(0)
-            self.s_color.setValue(25)
-            self.s_mouth.setValue(0)
-            self.chk_cap30.setChecked(True)
+    def _shortcuts(self) -> None:
+        for keys, action in (
+            ("Ctrl+O", self._pick_media), ("Ctrl+E", self._on_export_clicked), ("Left", lambda: self._step(-1)),
+            ("Right", lambda: self._step(1)), ("Shift+Left", lambda: self._step(-1, True)),
+            ("Shift+Right", lambda: self._step(1, True)), ("C", self.btn_compare.toggle), ("Z", self.btn_zoom.toggle),
+            ("S", self._split_here), ("Escape", self._stop_movie),
+        ):
+            QShortcut(QKeySequence(keys), self, activated=action)
 
-    def _collect_settings(self) -> RenderSettings:
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        hide_native_title(self)
+
+    def eventFilter(self, watched, event) -> bool:
+        """Space plays, holding X shows the original, whatever has the focus."""
+        if (event.type() in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease)
+                and event.key() in (Qt.Key.Key_Space, Qt.Key.Key_X) and not event.modifiers()
+                and self.centre.currentIndex() == 0 and self.isActiveWindow()
+                and not isinstance(QApplication.focusWidget(), QLineEdit)):
+            down = event.type() == QEvent.Type.KeyPress
+            if not event.isAutoRepeat():
+                if event.key() == Qt.Key.Key_X:
+                    self._show_original(down)
+                elif down:
+                    self._toggle_source()
+            return True
+        return super().eventFilter(watched, event)
+
+    def _retheme(self) -> None:
+        theme.apply_scheme(QApplication.instance())
+        for button in self.findChildren(QPushButton):
+            if button.property("iconName"):
+                button.setIcon(theme.icon(button.property("iconName"), button.property("iconTint")))
+        self.backdrop.retheme()
+        self._refresh_characters()
+        self._show_play_state()
+        for widget in self.findChildren(QWidget):
+            widget.update()
+
+    def _say(self, text: str, warn: bool = False) -> None:
+        self.message.setObjectName("warn" if warn else "muted")
+        self.message.style().unpolish(self.message)
+        self.message.style().polish(self.message)
+        self.message.setText(text)
+        self.message.setVisible(bool(text))
+
+    # ── Look & preferences ───────────────────────────────────────────────
+
+    def _set_enhancer(self, wanted) -> None:
+        for key in wanted:
+            index = self.cb_enhancer.findData(key)
+            if index >= 0:
+                self.cb_enhancer.blockSignals(True)
+                self.cb_enhancer.setCurrentIndex(index)
+                self.cb_enhancer.blockSignals(False)
+                return
+
+    def _apply_preset(self, key: str) -> None:
+        clarity, colour, mouth, sharp, _extra = PRESETS[key]
+        self.look = key
+        for slider, value in ((self.s_clarity, clarity), (self.s_color, colour),
+                              (self.s_mouth, mouth), (self.s_sharp, sharp)):
+            slider.default = value
+            slider.set_silently(value)
+        self._on_look_changed()
+
+    def _on_look_changed(self, *_args) -> None:
+        self.preset.select(self.look)
+        self._preview_timer.start()
+        self._save_timer.start()
+
+    def _on_more(self, on: bool) -> None:
+        self.more.setVisible(on)
+        self.btn_more.setText("收起" if on else "更多调节")
+
+    def _settings(self) -> RenderSettings:
         return RenderSettings(
-            enhancer=self.cb_enhancer.currentText(),
-            enhance_strength=self.s_enh.value() / 100.0,
+            enhancer=self.cb_enhancer.currentData() or "None",
+            enhance_strength=self.s_clarity.value() / 100.0,
             color_match=self.s_color.value() / 100.0,
             mouth_mask=self.s_mouth.value() / 100.0,
             sharpness=self.s_sharp.value() / 100.0,
             temporal_smooth=self.chk_smooth.isChecked(),
-            cap_30fps=self.chk_cap30.isChecked(),
-            det_size=640,
+            cap_30fps=self.chk_cap.isChecked(),
             keep_audio=self.chk_audio.isChecked(),
+            **PRESETS[self.look][4],
         )
 
-    # ── Character Library Handlers ───────────────────────────────────────
-
-    def _sync_character_dropdowns(self) -> None:
-        cur_seg = self.cb_seg_char.currentData()
-        cur_live = self.cb_live_char.currentData()
-        for cb in (self.cb_seg_char, self.cb_live_char):
-            cb.blockSignals(True)
-            cb.clear()
-            for cid in self.char_order:
-                c = self.characters[cid]
-                cb.addItem(f"{c.name} ({len(c.image_paths)}张图)", cid)
-            cb.addItem("原脸（不换脸）", None)
-            cb.blockSignals(False)
-        # Restore selections; auto-pick first character for live webcam when first added
-        idx_s = self.cb_seg_char.findData(cur_seg)
-        if idx_s >= 0:
-            self.cb_seg_char.setCurrentIndex(idx_s)
-        if cur_live is None and self.char_order:
-            self.cb_live_char.setCurrentIndex(0)
-        else:
-            idx_l = self.cb_live_char.findData(cur_live)
-            if idx_l >= 0:
-                self.cb_live_char.setCurrentIndex(idx_l)
-        self._on_live_char_changed()
-
-    def _refresh_char_list(self) -> None:
-        cur_row = self.list_chars.currentRow()
-        self.list_chars.clear()
-        for cid in self.char_order:
-            c = self.characters[cid]
-            item = QListWidgetItem(f"{c.name}   ·   {len(c.image_paths)} 张参考图")
-            if c.thumb_bgr is not None:
-                item.setIcon(bgr_to_qpixmap(c.thumb_bgr, 48, 48))
-            item.setData(Qt.ItemDataRole.UserRole, cid)
-            self.list_chars.addItem(item)
-        if self.char_order:
-            self.list_chars.setCurrentRow(max(0, min(cur_row, len(self.char_order) - 1)))
-        self._sync_character_dropdowns()
-
-    def _selected_char_id(self) -> Optional[str]:
-        item = self.list_chars.currentItem()
-        return item.data(Qt.ItemDataRole.UserRole) if item else (self.char_order[0] if self.char_order else None)
-
-    def _on_add_character(self, select_for_live: bool = False) -> None:
-        paths, _ = QFileDialog.getOpenFileNames(
-            self, "选择角色人脸照片（可一次多选同一人的不同角度）", "",
-            "图片 (*.png *.jpg *.jpeg *.webp *.bmp)",
-        )
-        if not paths:
-            return
-        default_name = os.path.splitext(os.path.basename(paths[0]))[0]
-        name, ok = QInputDialog.getText(self, "角色名称", "给这个角色起个名字（如 彭于晏 / 黄仁勋）：", text=default_name)
-        if not ok or not name.strip():
-            return
-        self.lbl_status.setText("正在提取人脸特征...")
-        QApplication.processEvents()
-        emb, thumb, ref_embs, ref_yaws = self.engine.build_character_profile(paths)
-        if emb is None:
-            QMessageBox.warning(self, "未检测到人脸", "所选照片中没有检测到清晰的人脸，请换一张正脸照。")
-            self.lbl_status.setText("就绪")
-            return
-        char = CharacterProfile(
-            name=name.strip(),
-            image_paths=list(paths),
-            embedding=emb,
-            thumb_bgr=thumb,
-            ref_embeddings=ref_embs,
-            ref_yaws=ref_yaws,
-        )
-        self.characters[char.id] = char
-        self.char_order.append(char.id)
-        self._refresh_char_list()
-        self.list_chars.setCurrentRow(len(self.char_order) - 1)
-        if select_for_live:
-            idx_l = self.cb_live_char.findData(char.id)
-            if idx_l >= 0:
-                self.cb_live_char.setCurrentIndex(idx_l)
-        self.lbl_status.setText(f"已添加角色：{char.name}（{len(ref_embs)} 张多角度参考图）")
-        self._refresh_preview()
-
-    def _on_add_ref_photo(self) -> None:
-        cid = self._selected_char_id()
-        if not cid or cid not in self.characters:
-            QMessageBox.information(self, "提示", "请先添加一个角色，再给它追加参考图。")
-            return
-        paths, _ = QFileDialog.getOpenFileNames(
-            self, "追加同一角色的其他角度照片", "",
-            "图片 (*.png *.jpg *.jpeg *.webp *.bmp)",
-        )
-        if not paths:
-            return
-        c = self.characters[cid]
-        merged = c.image_paths + [p for p in paths if p not in c.image_paths]
-        self.lbl_status.setText(f"正在融合 {c.name} 的 {len(merged)} 张参考图特征...")
-        QApplication.processEvents()
-        emb, thumb, ref_embs, ref_yaws = self.engine.build_character_profile(merged)
-        if emb is None:
-            QMessageBox.warning(self, "提示", "追加的照片未能提取出有效人脸。")
-            return
-        c.image_paths = merged
-        c.embedding = emb
-        c.ref_embeddings = ref_embs
-        c.ref_yaws = ref_yaws
-        if thumb is not None:
-            c.thumb_bgr = thumb
-        self._refresh_char_list()
-        self.lbl_status.setText(f"已更新 {c.name}，当前融合 {len(merged)} 张参考图")
-        self._refresh_preview()
-
-    def _on_delete_character(self) -> None:
-        cid = self._selected_char_id()
-        if not cid:
-            return
-        self.characters.pop(cid, None)
-        if cid in self.char_order:
-            self.char_order.remove(cid)
-        self.segments = [s for s in self.segments if s.character_id != cid]
-        self._refresh_char_list()
-        self._refresh_segment_list()
-
-    def _on_char_selected(self, _row: int) -> None:
-        if self.target_path and not self.segments:
-            self._refresh_preview()
-
-    # ── Target Media & Scrubber ──────────────────────────────────────────
-
-    def _on_pick_target(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(
-            self, "选择你的原视频或图片", "",
-            "视频与图片 (*.mp4 *.mov *.mkv *.avi *.m4v *.webm *.png *.jpg *.jpeg *.webp)",
-        )
-        if not path:
-            return
-        ext = os.path.splitext(path)[1].lower()
-        self.target_path = path
-        self.target_is_image = ext in IMAGE_EXTS
-        self.segments.clear()
-        self._refresh_segment_list()
-
-        if self.target_is_image:
-            self.current_raw_frame = imread_unicode(path)
-            h, w = self.current_raw_frame.shape[:2] if self.current_raw_frame is not None else (0, 0)
-            self.lbl_target_info.setText(f"{os.path.basename(path)}  ·  图片 {w}×{h}")
-            self.s_timeline.setEnabled(False)
-            self.s_timeline.setRange(0, 0)
-            self.lbl_cur_time.setText("00:00.0")
-            self.lbl_tot_time.setText("00:00.0")
-        else:
-            self.video_info = probe_video_info(path)
-            w = int(self.video_info.get("width", 0))
-            h = int(self.video_info.get("height", 0))
-            fps = self.video_info.get("fps", 30.0)
-            dur = self.video_info.get("duration", 0.0)
-            self.lbl_target_info.setText(f"{os.path.basename(path)}  ·  {w}×{h} · {fps:.0f}fps · {fmt_time(dur)}")
-            self.s_timeline.setEnabled(True)
-            self.s_timeline.setRange(0, max(1, int(dur * 10)))  # 0.1s resolution
-            self.s_timeline.setValue(0)
-            self.lbl_cur_time.setText("00:00.0")
-            self.lbl_tot_time.setText(fmt_time(dur))
-            self._load_video_frame_at(0.0)
-
-        self._refresh_preview()
-
-    def _load_video_frame_at(self, sec: float) -> None:
-        if not self.target_path or self.target_is_image:
-            return
-        cap = cv2.VideoCapture(self.target_path)
-        if cap.isOpened():
-            cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, sec * 1000.0))
-            ok, frame = cap.read()
-            if ok and frame is not None:
-                self.current_raw_frame = frame
-            cap.release()
-
-    def _on_scrub_moved(self, val: int) -> None:
-        self.lbl_cur_time.setText(fmt_time(val / 10.0))
-
-    def _on_scrub_released(self) -> None:
-        sec = self.s_timeline.value() / 10.0
-        self._load_video_frame_at(sec)
-        self._refresh_preview()
-
-    def _refresh_preview(self) -> None:
-        if self.current_raw_frame is None:
-            return
-        t_sec = self.s_timeline.value() / 10.0 if not self.target_is_image else 0.0
-        cid = self.engine.resolve_character_at_time(t_sec, self.segments, self._selected_char_id())
-        char = self.characters.get(cid) if cid else None
-        if char is not None and char.embedding is not None:
-            self.lbl_status.setText(f"正在生成预览（{char.name}）...")
-            QApplication.processEvents()
+    def _restore_look(self) -> None:
+        self.worker.looks = {key: look_settings(key, self.cb_enhancer.currentData() or "None") for key in PRESETS}
+        self._apply_preset("natural")
+        saved = self.prefs.get("studio_look")
+        if isinstance(saved, dict):
             try:
-                self.current_swapped_frame = self.engine.swap_frame(
-                    self.current_raw_frame, char.embedding, self._collect_settings(), character=char
-                )
-                self._show_swapped_preview()
-                self.lbl_status.setText(f"预览已更新 · 当前角色：{char.name}（按住「按住对比原图」可对比）")
-            except Exception as exc:
-                self.lbl_status.setText(f"预览出错：{exc}")
+                self._apply_preset(saved["base"] if saved["base"] in PRESETS else "natural")
+                self._set_enhancer([saved["enhancer"]])
+                for slider, key in ((self.s_clarity, "clarity"), (self.s_color, "color"),
+                                    (self.s_mouth, "mouth"), (self.s_sharp, "sharp")):
+                    slider.set_silently(int(saved[key]))
+                for check, key in ((self.chk_smooth, "smooth"), (self.chk_cap, "cap"),
+                                   (self.chk_audio, "audio"), (self.chk_voice, "voice")):
+                    check.setChecked(bool(saved[key]))
+            except (KeyError, TypeError, ValueError):
+                self._apply_preset("natural")
+        self._preview_timer.stop()
+
+    def _save_prefs(self) -> None:
+        self.prefs.pop("look", None)  # older versions let the camera overwrite the export quality here
+        self.prefs.update(
+            order=list(self.characters), output_dir=self.output_dir, window=[self.width(), self.height()],
+            studio_look=dict(base=self.look, enhancer=self.cb_enhancer.currentData(), clarity=self.s_clarity.value(),
+                             color=self.s_color.value(), mouth=self.s_mouth.value(), sharp=self.s_sharp.value(),
+                             smooth=self.chk_smooth.isChecked(), cap=self.chk_cap.isChecked(),
+                             audio=self.chk_audio.isChecked(), voice=self.chk_voice.isChecked()))
+        store.save_settings(self.prefs)
+
+    # ── Recently used ────────────────────────────────────────────────────
+
+    def _recent(self) -> List[str]:
+        saved = self.prefs.get("recent")
+        return [p for p in saved if isinstance(p, str)] if isinstance(saved, list) else []
+
+    @staticmethod
+    def _recent_thumb(path: str) -> str:
+        return os.path.join(store.DATA_DIR, "recent", hashlib.sha1(path.encode()).hexdigest()[:16] + ".jpg")
+
+    def _remember(self, path: str, frame) -> None:
+        h, w = frame.shape[:2]
+        k = 320 / max(w, 1)
+        thumb = self._recent_thumb(path)
+        os.makedirs(os.path.dirname(thumb), exist_ok=True)
+        imwrite_unicode(thumb, cv2.resize(frame, (320, max(1, int(h * k))), interpolation=cv2.INTER_AREA))
+        before = self._recent()
+        kept = [path] + [p for p in before if p != path]
+        for old in kept[8:]:
+            if os.path.isfile(self._recent_thumb(old)):
+                os.remove(self._recent_thumb(old))
+        self.prefs["recent"] = kept[:8]
+        self._save_timer.start()
+
+    def _show_recent(self) -> None:
+        self.home.set_recent([(p, self._recent_thumb(p)) for p in self._recent()
+                              if os.path.isfile(p) and os.path.isfile(self._recent_thumb(p))])
+
+    # ── Characters ───────────────────────────────────────────────────────
+
+    def _tint(self, char_id: Optional[str]) -> str:
+        if not char_id or char_id not in self.characters:
+            return "#7B828E"
+        return theme.CHARACTER_COLORS[list(self.characters).index(char_id) % len(theme.CHARACTER_COLORS)]
+
+    def _name(self, char_id: Optional[str]) -> str:
+        char = self.characters.get(char_id) if char_id else None
+        return char.name if char else "原脸"
+
+    def _active_segment(self) -> int:
+        position = self.timeline.position if self.media and not self.media.is_image else 0.0
+        return max((i for i, s in enumerate(self.segments) if s.start_sec <= position + 1e-6), default=0)
+
+    def _active_id(self) -> Optional[str]:
+        return self.segments[self._active_segment()].character_id
+
+    def _refresh_characters(self) -> None:
+        while self.wall.count():
+            widget = self.wall.takeAt(0).widget()
+            if widget:
+                widget.hide()
+                widget.deleteLater()
+        active = self._active_id()
+        tiles = [PortraitTile(c.id, c.name, "char", c.thumb_bgr, self._tint(c.id), c.id == active,
+                              bool(c.voice_path), len(c.ref_embeddings)) for c in self.characters.values()]
+        for i, tile in enumerate(tiles):
+            self.wall.addWidget(tile, i // 2, i % 2)
+        row = (len(tiles) + 1) // 2
+        extra = [PortraitTile("", "新角色", "add")]
+        if self.characters:
+            extra.append(PortraitTile("", "原脸", "none", selected=active is None))
+        for i, tile in enumerate(extra):
+            self.wall.addWidget(tile, row, i, 1, 1 if len(extra) > 1 else 2)
+        for tile in tiles + extra:
+            tile.clicked.connect(self._on_card if tile.kind != "add" else lambda _cid: self._add_character())
+            tile.menuRequested.connect(self._on_card_menu)
+            tile.photosDropped.connect(lambda cid, files: self._read_photos(files, cid or None))
+            tile.voiceDropped.connect(self._read_voice)
+        self.lbl_count.setText(f"{len(tiles)} 个角色" if tiles else "")
+        char = self.characters.get(active or "")
+        self.detail.show_character(char, self._photo_tip(char) if char else "")
+        self.home.fan.set_people([(c.thumb_bgr, self._tint(c.id)) for c in self.characters.values()])
+        self.timeline.faces = {c.name: avatar(c.thumb_bgr, 22) for c in self.characters.values()}
+        self.timeline.faces["原脸"] = avatar(None, 22)
+        self._shown_active = active
+
+    @staticmethod
+    def _photo_tip(char: CharacterProfile) -> str:
+        small = char.thumb_bgr is not None and min(char.thumb_bgr.shape[:2]) < 180
+        if len(char.ref_embeddings) < 2:
+            return "只有 1 张" + ("，而且脸有点小" if small else "") + "。再加 2–3 张不同角度的，转头会更像"
+        return "照片里的脸有点小，换张清楚的会更像" if small else ""
+
+    def _on_card(self, char_id: str) -> None:
+        self.segments[self._active_segment()].character_id = char_id or None
+        self._refresh_characters()
+        self._refresh_timeline()
+        self._refresh_actions()
+        self._configure_camera()
+        if self.rules and not any(r.follow_timeline for r in self.rules):
+            self._say("现在是按人指定的，点画面里的脸来换；想恢复自动，点右边「取消按人指定」")
+        self._request_preview(True)
+
+    def _add_character(self) -> None:
+        files, _ = QFileDialog.getOpenFileNames(self, "选同一个人的照片（可以多选）", "", IMAGE_FILTER)
+        if files:
+            self._read_photos(files, None)
+
+    def _read_photos(self, files: List[str], char_id: Optional[str]) -> None:
+        char = self.characters.get(char_id) if char_id else None
+        paths = (list(char.image_paths) if char else []) + list(files)
+        self.stage.set_busy("正在看照片…")
+        self.worker.request_photos((char_id if char else None, list(files)), paths)
+
+    def _on_photos(self, context, reports) -> None:
+        char_id, files = context
+        self.stage.set_busy("")
+        fresh = [r for r in reports if r.path in files]
+        problems = [f"{os.path.basename(r.path)}：{r.note}" for r in fresh if r.note]
+        if not any(r.used for r in fresh):
+            QMessageBox.information(self, "照片用不了", "\n".join(problems) or "没找到清楚的人脸，换一张正脸照试试。")
+            return
+        old = self.characters.get(char_id) if char_id else None
+        if old:
+            name = old.name
         else:
-            self.current_swapped_frame = self.current_raw_frame
-            self._show_original_preview()
-            self.lbl_status.setText("当前时间点：原脸（不换脸）")
+            guess = os.path.splitext(os.path.basename(files[0]))[0]
+            # a real name, not something a camera or an app made up
+            guess = guess if re.fullmatch(r"[\u4e00-\u9fff·]{2,6}|[A-Za-z]{2,10}", guess) else ""
+            name, ok = QInputDialog.getText(self, "新建角色", "叫什么名字？", text=guess or f"角色 {len(self.characters) + 1}")
+            if not ok:
+                return
+            name = name.strip() or f"角色 {len(self.characters) + 1}"
+        try:
+            char = store.character_from_reports(name, reports, char_id)
+        except OSError as exc:
+            QMessageBox.warning(self, "没保存成功", str(exc))
+            return
+        if char is None:
+            return
+        was_empty = not self.characters
+        self.characters[char.id] = char
+        if was_empty or (not old and self._active_id() is None and len(self.segments) == 1):
+            self.segments[self._active_segment()].character_id = char.id
+        self._refresh_all()
+        self._save_prefs()
+        self._configure_camera()
+        used = sum(r.used for r in fresh)
+        text = f"{char.name}：用上了 {used} 张照片"
+        self._say(text + ("。" + "；".join(problems) if problems else ""), warn=bool(problems))
+        self._request_preview(True)
 
-    def _show_original_preview(self) -> None:
-        if self.current_raw_frame is not None:
-            pm = bgr_to_qpixmap(self.current_raw_frame, self.preview_label.width() - 8, self.preview_label.height() - 8)
-            self.preview_label.setPixmap(pm)
+    def _on_card_menu(self, char_id: str, pos) -> None:
+        char = self.characters.get(char_id)
+        if not char:
+            return
+        menu = QMenu(self)
+        menu.addAction("加照片…", lambda: self._pick_more_photos(char_id))
+        if fc_voice.available():
+            self._fill_voice_menu(menu.addMenu("换个声音" if char.voice_path else "加声音"), char)
+        menu.addAction("改名…", lambda: self._rename(char_id))
+        menu.addSeparator()
+        menu.addAction("删除角色…", lambda: self._delete_character(char_id))
+        menu.exec(pos)
 
-    def _show_swapped_preview(self) -> None:
-        img = self.current_swapped_frame if self.current_swapped_frame is not None else self.current_raw_frame
-        if img is not None:
-            pm = bgr_to_qpixmap(img, self.preview_label.width() - 8, self.preview_label.height() - 8)
-            self.preview_label.setPixmap(pm)
+    def _fill_voice_menu(self, menu: QMenu, char: CharacterProfile) -> None:
+        menu.addAction("选一段录音…", lambda: self._pick_voice(char.id))
+        for label, path in fc_voice.builtin_samples():
+            menu.addAction(label, lambda p=path: self._read_voice(char.id, p))
+        if char.voice_path:
+            menu.addSeparator()
+            menu.addAction("去掉声音", lambda: self._drop_voice(char.id))
 
-    # ── Multi-Character Timeline Segments ────────────────────────────────
+    def _on_voice_menu(self, char_id: str, pos) -> None:
+        menu = QMenu(self)
+        self._fill_voice_menu(menu, self.characters[char_id])
+        menu.exec(pos)
 
-    def _normalize_segments(self) -> None:
-        self.segments.sort(key=lambda s: s.start_sec)
-        # Deduplicate same start_sec (keep latest)
-        dedup: List[TimelineSegment] = []
-        for s in self.segments:
-            if dedup and abs(dedup[-1].start_sec - s.start_sec) < 0.05:
-                dedup[-1] = s
+    def _pick_more_photos(self, char_id: str) -> None:
+        files, _ = QFileDialog.getOpenFileNames(self, "加几张不同角度的照片", "", IMAGE_FILTER)
+        if files:
+            self._read_photos(files, char_id)
+
+    def _pick_voice(self, char_id: str) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "选一段目标声音（10 秒左右，没有配乐）", "", VOICE_FILTER)
+        if path:
+            self._read_voice(char_id, path)
+
+    def _read_voice(self, char_id: str, path: str) -> None:
+        if self._rendering() or not fc_voice.available():
+            return
+        self._say("正在整理这段声音…")
+        worker = VoiceSampleWorker(self.characters[char_id], path)
+        worker.ready.connect(self._on_voice_ready)
+        self._run_thread(worker)
+
+    def _on_voice_ready(self, char_id: str, problem: str) -> None:
+        char = self.characters.get(char_id)
+        if char is None:
+            return
+        self._say(problem or f"{char.name}：声音加好了，导出时会一起换", warn=bool(problem))
+        self._refresh_characters()
+        self._refresh_actions()
+
+    def _hear(self, path: Optional[str]) -> None:
+        if path and os.path.isfile(path):
+            self.voice_player.setSource(QUrl())  # same file name after a change: force a reload
+            self.voice_player.setSource(QUrl.fromLocalFile(path))
+            self.voice_player.play()
+
+    def _drop_voice(self, char_id: str) -> None:
+        self.voice_player.setSource(QUrl())
+        store.set_voice(self.characters[char_id], None)
+        self._refresh_characters()
+        self._refresh_actions()
+
+    def _on_voice_toggled(self, _on: bool) -> None:
+        self._save_timer.start()
+        self._refresh_actions()
+
+    def _voice_state(self):
+        """(can the checkbox do anything, what to tell the user)"""
+        if not any(c.voice_path for c in self.characters.values()):
+            return False, "先在左边点「给 TA 加声音」"
+        if self.media is None or self.media.is_image:
+            return True, ""
+        if not self.media.info.get("audio_codecs"):
+            return False, "这段视频没有声音"
+        if not self.chk_audio.isChecked():
+            return False, "「保留声音」关着，声音不会导出"
+        plan = self._plan()
+        if not fc_voice.plan_spans(plan.characters, plan.segments, plan.default_char_id, plan.rules,
+                                   0.0, self.media.duration):
+            picked = plan.rules and not any(r.follow_timeline for r in plan.rules)
+            return False, "分不清是谁在说话，这次保留原声" if picked else "现在用的角色还没有声音"
+        return True, "这一段谁说话都会换；没加声音的角色保留原声" if self.chk_voice.isChecked() else ""
+
+    def _rename(self, char_id: str) -> None:
+        char = self.characters[char_id]
+        name, ok = QInputDialog.getText(self, "改名", "新名字", text=char.name)
+        if ok and name.strip():
+            char.name = name.strip()
+            store.save_character(char)
+            self._refresh_all()
+
+    def _delete_character(self, char_id: str) -> None:
+        char = self.characters[char_id]
+        box = QMessageBox(self)
+        box.setText(f"删除「{char.name}」？")
+        box.setInformativeText("只删这里保存的副本，你原来的照片不受影响。")
+        yes = box.addButton("删除", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is not yes:
+            return
+        self.characters.pop(char_id)
+        store.delete_character(char_id)
+        fallback = next(iter(self.characters), None)
+        for segment in self.segments:
+            if segment.character_id == char_id:
+                segment.character_id = fallback if len(self.segments) == 1 else None
+        self.rules = [r for r in self.rules if r.character_id != char_id]
+        self._refresh_all()
+        self._save_prefs()
+        self._configure_camera()
+        self._request_preview(True)
+
+    # ── Media ────────────────────────────────────────────────────────────
+
+    def _pick_media(self) -> None:
+        if self.centre.currentIndex() == 1 or self._rendering():
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "选择视频或图片", "", MEDIA_FILTER)
+        if path:
+            self._open_media(path)
+
+    def _open_media(self, path: str) -> None:
+        if self._rendering():
+            self._say("正在导出，等它完成再换素材", warn=True)
+            return
+        if self.centre.currentIndex() == 1:
+            return
+        self._stop_movie()
+        self.centre.setCurrentWidget(self.work)
+        self.stage.set_busy("正在打开…")
+        probe = ProbeWorker(path, os.path.splitext(path)[1].lower() in IMAGE_EXTS)
+        probe.ready.connect(self._on_media)
+        self._run_thread(probe)
+
+    def _run_thread(self, thread) -> None:
+        self._threads.append(thread)
+        thread.finished.connect(lambda: self._threads.remove(thread) if thread in self._threads else None)
+        thread.start()
+
+    def _on_media(self, media: Media) -> None:
+        self.stage.set_busy("")
+        if not media.info["width"] or (not media.is_image and media.duration <= 0):
+            self._say(f"打不开 {os.path.basename(media.path)}，换成 mp4 或 mov 试试", warn=True)
+            if self.media is None:
+                QMessageBox.information(self, "打不开", f"{os.path.basename(media.path)} 打不开，换成 mp4 或 mov 试试。")
+                self.centre.setCurrentWidget(self.home)
+            return
+        keep = self._active_id()
+        self.media, self.result, self.rules = media, None, []
+        self.segments = [TimelineSegment(0.0, 0.0, keep)]
+        self.stage.clear()
+        self.closeup.clear()
+        self.preset.set_pictures({})
+        self.done_row.hide()
+        self.lbl_progress.hide()
+        name = os.path.basename(media.path)
+        self.lbl_media.setText(self.lbl_media.fontMetrics().elidedText(name, Qt.TextElideMode.ElideMiddle, 220))
+        self.lbl_media.setToolTip(media.path)
+        detail = f"{media.info['width']}×{media.info['height']}"
+        if not media.is_image:
+            detail += f" · {media.fps:.4g} 帧 · {fmt_time(media.duration)}"
+            detail += " · HDR 会转成普通色彩" if media.info["hdr"] else ""
+        self.lbl_detail.setText(detail)
+        self.timeline.set_media(media.duration)
+        self.lbl_time.setText(fmt_time(0))
+        self.lbl_total.setText(f"/ {fmt_time(media.duration)}")
+        self._new_media = True
+        if not media.is_image:
+            strip = StripWorker(media)
+            strip.ready.connect(lambda path, images: self.media and self.media.path == path
+                                and self.timeline.set_strip(images))
+            strip.wave.connect(lambda path, levels: self.media and self.media.path == path
+                               and self.timeline.set_wave(levels))
+            self._run_thread(strip)
+        self._say("" if self.characters else "左边新建一个角色，就能看到效果")
+        self._refresh_all()
+        self._request_preview(True)
+
+    # ── Preview ──────────────────────────────────────────────────────────
+
+    def _plan(self) -> Plan:
+        ordered = self.segments
+        for i, segment in enumerate(ordered):
+            segment.end_sec = ordered[i + 1].start_sec if i + 1 < len(ordered) else 0.0
+        return Plan(self.characters, ordered if len(ordered) > 1 else [], ordered[0].character_id,
+                    self.rules, self._settings(), self.chk_voice.isChecked()).copy()
+
+    def _request_preview(self, swap: bool) -> None:
+        if self.media is None or self._rendering():
+            return
+        self._token += 1
+        if swap:
+            self.stage.set_busy("正在算效果…")
+        self.worker.request_preview(PreviewRequest(
+            self.media, 0.0 if self.media.is_image else self.timeline.position, self._plan(), swap, self._token))
+
+    def _on_frame(self, result: PreviewResult) -> None:
+        if self.media is None or self._rendering():
+            return
+        if self._new_media:
+            self._new_media = False
+            self.backdrop.show_picture(result.frame)
+            self._remember(self.media.path, result.frame)
+        same = self.result is not None and self.result.sec == result.sec and self.stage._original is not None
+        if not same:
+            self.result = None
+            self.stage.set_original(result.frame)
+        elif result.token != self._token:
+            return
+
+    def _on_preview(self, result: PreviewResult) -> None:
+        if result.token != self._token or self._rendering():
+            return
+        self.result = result
+        self.stage.set_busy("")
+        self._show_boxes()
+        self._show_closeup()
+        if not result.faces:
+            self._say("这一帧没找到人脸，拖一下时间轴看别的地方")
+        elif len(result.faces) > 1 and not self.rules:
+            self._say(f"画面里有 {len(result.faces)} 个人，默认换最大的那张脸。想换别人，直接点 TA 的脸")
+        elif result.swapped is not None or self.message.objectName() == "muted":
+            self._say(self._rule_text())
+        self._refresh_actions()
+
+    def _show_closeup(self) -> None:
+        result, char, bbox = self.result, self.characters.get(self._active_id() or ""), None
+        for obs, match in zip(result.faces, result.matches):
+            if self.rules and 0 <= match.rule < len(self.rules):
+                chosen = self.rules[match.rule]
+                char = char if chosen.follow_timeline else self.characters.get(chosen.character_id or "")
+                bbox = obs.bbox
+                break
+            if match.primary and not self.rules:
+                bbox = obs.bbox
+                break
+        if bbox is None and result.faces:
+            bbox = result.faces[0].bbox
+        self.closeup.show_faces(char.thumb_bgr if char else None, result.frame, result.swapped, bbox, result.likeness)
+
+    def _rule_text(self) -> str:
+        return f"按人指定了 {len(self.rules)} 个人，其他人保持原脸" if self.rules else ""
+
+    def _show_boxes(self) -> None:
+        result = self.result
+        if result is None:
+            return
+        boxes, focus = [], None
+        for obs, match in zip(result.faces, result.matches):
+            label, tint = "", "#FFFFFF"
+            if match.rule >= 0 and match.rule < len(self.rules):
+                r = self.rules[match.rule]
+                cid = self._active_id() if r.follow_timeline else r.character_id
+                label, tint = self._name(cid), self._tint(cid)
+            elif match.primary and not self.rules:
+                cid = self._active_id()
+                label, tint = self._name(cid), self._tint(cid)
+            if focus is None or label:
+                focus = obs.bbox if (focus is None or match.primary or match.rule >= 0) else focus
+            boxes.append((obs.bbox, label, tint))
+        self.stage.set_result(result.swapped, boxes, focus)
+
+    def _on_worker_failed(self, text: str) -> None:
+        self.stage.set_busy("")
+        self._say(text, warn=True)
+
+    def _show_original(self, on: bool) -> None:
+        self.stage.show_original = on
+        self.stage.update()
+
+    def _on_zoom(self, on: bool) -> None:
+        self.stage.zoomed = on
+        self.stage.update()
+
+    def _on_compare(self, on: bool) -> None:
+        self.stage.compare = on
+        self.stage.update()
+
+    # ── Choosing people in the picture ───────────────────────────────────
+
+    def _on_face_clicked(self, index: int, pos) -> None:
+        if self.result is None or self._rendering() or index >= len(self.result.faces):
+            return
+        if not self.characters:
+            self._add_character()
+            return
+        result, match = self.result, self.result.matches[index]
+        current = self.rules[match.rule] if 0 <= match.rule < len(self.rules) else None
+
+        def assign(char_id: Optional[str], follow: bool = False) -> None:
+            if current is not None:
+                current.character_id, current.follow_timeline = char_id, follow
             else:
-                dedup.append(s)
-        for i in range(len(dedup)):
-            dedup[i].end_sec = dedup[i + 1].start_sec if i + 1 < len(dedup) else 0.0
-        self.segments = dedup
+                embedding = self.engine.embed_face(result.frame, result.faces[index])
+                if embedding is None:
+                    self._say("这张脸太糊了，拖到清楚一点的画面再点", warn=True)
+                    return
+                self.rules.append(PersonRule(embedding, char_id, follow))
+            self._refresh_all()
+            self._say(self._rule_text())
+            self._request_preview(True)
 
-    def _refresh_segment_list(self) -> None:
-        self._normalize_segments()
-        self.list_segments.clear()
-        if not self.segments:
-            self.list_segments.addItem("（未设置分镜：将全程使用左侧选中的单个角色）")
+        def forget() -> None:
+            self.rules.remove(current)
+            self._refresh_all()
+            self._request_preview(True)
+
+        menu = QMenu(self)
+        title = menu.addAction("这个人换成")
+        title.setEnabled(False)
+        for char in self.characters.values():
+            action = menu.addAction(char.name, lambda cid=char.id: assign(cid))
+            action.setCheckable(True)
+            action.setChecked(bool(current and not current.follow_timeline and current.character_id == char.id))
+        menu.addSeparator()
+        if len(self.segments) > 1:
+            menu.addAction("跟着时间轴换", lambda: assign(None, True))
+        menu.addAction("保持原脸", lambda: assign(None))
+        if current is not None:
+            menu.addAction("不再单独指定", forget)
+        menu.exec(pos)
+
+    def _clear_rules(self) -> None:
+        self.rules = []
+        self._refresh_all()
+        self._say("")
+        self._request_preview(True)
+
+    # ── Timeline ─────────────────────────────────────────────────────────
+
+    def _refresh_all(self) -> None:
+        self._refresh_characters()
+        self._refresh_timeline()
+        self._refresh_actions()
+
+    def _refresh_timeline(self) -> None:
+        if self.media is None or self.media.is_image:
+            self.timeline.set_blocks([])
             return
-        for seg in self.segments:
-            cname = self.characters[seg.character_id].name if (seg.character_id and seg.character_id in self.characters) else "原脸（不换脸）"
-            end_str = fmt_time(seg.end_sec) if seg.end_sec > 0 else "结尾"
-            self.list_segments.addItem(f"{fmt_time(seg.start_sec)}  →  {end_str}    |    {cname}")
+        blocks = []
+        for i, segment in enumerate(self.segments):
+            end = self.segments[i + 1].start_sec if i + 1 < len(self.segments) else self.media.duration
+            blocks.append((segment.start_sec, end, self._name(segment.character_id), self._tint(segment.character_id)))
+        self.timeline.set_blocks(blocks)
 
-    def _on_add_segment(self) -> None:
-        if not self.target_path or self.target_is_image:
-            QMessageBox.information(self, "提示", "分镜时间轴仅用于视频，请先选择一个视频素材。")
+    def _on_scrub(self, sec: float) -> None:
+        self._stop_movie()
+        self.lbl_time.setText(fmt_time(sec))
+        self._request_preview(False)
+
+    def _seek(self, sec: float) -> None:
+        if self.media is None or self.media.is_image:
             return
-        sec = self.s_timeline.value() / 10.0
-        cid = self.cb_seg_char.currentData()
-        self.segments.append(TimelineSegment(start_sec=sec, end_sec=0.0, character_id=cid))
-        self._refresh_segment_list()
-        self._refresh_preview()
+        self._stop_movie()
+        self.timeline.set_position(sec)
+        self.lbl_time.setText(fmt_time(self.timeline.position))
+        if self._active_id() != self._shown_active:
+            self._refresh_characters()
+        self._refresh_actions()
+        self._request_preview(True)
 
-    def _on_delete_segment(self) -> None:
-        row = self.list_segments.currentRow()
-        if 0 <= row < len(self.segments):
-            self.segments.pop(row)
-            self._refresh_segment_list()
-            self._refresh_preview()
+    def _step(self, direction: int, second: bool = False) -> None:
+        if self.media is None or self.media.is_image or self.centre.currentIndex() != 0:
+            return
+        shift = second or bool(QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier)
+        self._seek(self.timeline.position + direction * (1.0 if shift else 1.0 / self.media.fps))
 
-    def _on_clear_segments(self) -> None:
-        self.segments.clear()
-        self._refresh_segment_list()
-        self._refresh_preview()
+    def _split_here(self) -> None:
+        if not self.btn_split.isEnabled() or self.centre.currentIndex() != 0:
+            return
+        index = self._active_segment()
+        self.segments.insert(index + 1, TimelineSegment(
+            self.timeline.position, 0.0, self.segments[index].character_id))
+        self._refresh_all()
+        self._say("切好了。点左边的角色，这一段就换成 TA；边界可以拖，右键能删")
+
+    def _on_segment_moved(self, index: int, sec: float) -> None:
+        if 0 < index < len(self.segments):
+            self.segments[index].start_sec = sec
+            self._refresh_all()
+            self._seek(sec)
+
+    def _on_segment_menu(self, index: int, pos) -> None:
+        if not 0 <= index < len(self.segments):
+            return
+        menu = QMenu(self)
+        for char in self.characters.values():
+            menu.addAction(f"换成 {char.name}", lambda cid=char.id: self._set_segment(index, cid))
+        menu.addAction("这一段用原脸", lambda: self._set_segment(index, None))
+        if len(self.segments) > 1:
+            menu.addSeparator()
+            menu.addAction("删除这一段", lambda: self._remove_segment(index))
+        menu.exec(pos)
+
+    def _set_segment(self, index: int, char_id: Optional[str]) -> None:
+        self.segments[index].character_id = char_id
+        self._refresh_all()
+        self._request_preview(True)
+
+    def _remove_segment(self, index: int) -> None:
+        self.segments.pop(index)
+        self.segments[0].start_sec = 0.0
+        self._refresh_all()
+        self._request_preview(True)
 
     # ── Rendering ────────────────────────────────────────────────────────
 
-    def _on_change_out_dir(self) -> None:
-        d = QFileDialog.getExistingDirectory(self, "选择成片保存目录", self.output_dir)
-        if d:
-            self.output_dir = d
-            self.lbl_out_dir.setText(f"保存位置：{self.output_dir}")
+    def _rendering(self) -> bool:
+        return self.render is not None
 
-    def _on_start_render(self) -> None:
-        if self.render_worker is not None and self.render_worker.isRunning():
+    def _will_swap(self) -> bool:
+        ids = [s.character_id for s in self.segments]
+        if self.rules:
+            follow = any(r.follow_timeline for r in self.rules)
+            ids = [r.character_id for r in self.rules if not r.follow_timeline] + (ids if follow else [])
+        return any(i in self.characters for i in ids if i)
+
+    def _refresh_actions(self) -> None:
+        busy, media = self._rendering(), self.media
+        video = media is not None and not media.is_image
+        ready = media is not None and self._will_swap()
+        self.transport.setVisible(video)
+        self.btn_clear_rules.setVisible(bool(self.rules) and not busy)
+        for widget in (self.btn_prev, self.btn_next, self.timeline, self.btn_play_source):
+            widget.setEnabled(video and not busy)
+        self.btn_original.setEnabled(self.result is not None and self.result.swapped is not None)
+        inside = video and all(abs(s.start_sec - self.timeline.position) > 0.15 for s in self.segments)
+        self.btn_split.setEnabled(inside and not busy and bool(self.characters)
+                                  and self.timeline.position < media.duration - 0.15)
+        self.btn_sample.setEnabled(video and ready and not busy)
+        self.btn_open.setEnabled(not busy)
+        self.btn_open.setVisible(media is not None and self.centre.currentIndex() == 0)
+        self.btn_compare.setEnabled(media is not None)
+        self.btn_zoom.setEnabled(media is not None)
+        self.btn_export.setEnabled(busy or ready)
+        label = "停止" if busy else ("导出图片" if media and media.is_image else "导出成片")
+        self.btn_export.setText(label)
+        usable, hint = self._voice_state()
+        self.chk_voice.setEnabled(usable and not busy)
+        self.lbl_voice.setText(hint)
+        self.lbl_voice.setVisible(bool(hint))
+
+    def _show_output_dir(self) -> None:
+        shown = self.output_dir.replace(os.path.expanduser("~"), "~", 1)
+        self.btn_dir.setText(self.btn_dir.fontMetrics().elidedText(f"存到 {shown}", Qt.TextElideMode.ElideMiddle, 270))
+        self.btn_dir.setToolTip(f"{self.output_dir}\n点一下换位置")
+
+    def _pick_output_dir(self) -> None:
+        start = self.output_dir if os.path.isdir(self.output_dir) else os.path.expanduser("~/Movies")
+        folder = QFileDialog.getExistingDirectory(self, "成片存到哪里", start)
+        if folder:
+            self.output_dir = folder
+            self._show_output_dir()
+            self._save_timer.start()
+
+    def _output_path(self) -> str:
+        stem = os.path.splitext(os.path.basename(self.media.path))[0]
+        ids = [r.character_id for r in self.rules] or [s.character_id for s in self.segments]
+        names = list(dict.fromkeys(self._name(i) for i in ids if i in self.characters)) or ["换脸"]
+        who = "+".join(names[:3]) + ("等" if len(names) > 3 else "")
+        base = re.sub(r'[/:\\\0]', "_", f"{stem}_{who}_{datetime.now():%m%d-%H%M%S}")
+        return os.path.join(self.output_dir, base + (".png" if self.media.is_image else ".mp4"))
+
+    def _on_export_clicked(self) -> None:
+        if self.centre.currentIndex() != 0:
             return
-        if not self.target_path:
-            QMessageBox.warning(self, "缺少素材", "请先点击「选择视频或图片」加载素材。")
+        if self._rendering():
+            self.render.cancel()
+            self.btn_export.setEnabled(False)
+            self.lbl_progress.setText("正在停下来…")
             return
-        if not self.segments and not self._selected_char_id():
-            QMessageBox.warning(self, "缺少角色", "请先在左侧添加至少一个角色照片。")
+        if not self.btn_export.isEnabled():
             return
+        try:
+            os.makedirs(self.output_dir, exist_ok=True)
+        except OSError:
+            self._say("这个位置存不了，换个文件夹", warn=True)
+            return
+        self._start_render(self._output_path(), sample=False)
 
-        # Stop webcam if active so GPU/CoreML isn't contended
-        if self.webcam_worker is not None and self.webcam_worker.isRunning():
-            self._on_toggle_webcam()
+    def _render_sample(self) -> None:
+        if not self.btn_sample.isEnabled():
+            return
+        start = min(self.timeline.position, max(0.0, self.media.duration - 0.5))
+        self._start_render(os.path.join(tempfile.gettempdir(), f"facecraft_sample_{uuid.uuid4().hex[:8]}.mp4"),
+                           sample=True, start=start, end=start + SAMPLE_SECONDS)
 
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        ext = ".png" if self.target_is_image else ".mp4"
-        out_path = os.path.join(self.output_dir, f"换脸成片_{ts}{ext}")
+    def _start_render(self, path: str, sample: bool, start: float = 0.0, end: Optional[float] = None) -> None:
+        self._stop_movie()
+        self._stop_camera()
+        self._token += 1  # late previews must not paint over the render
+        self.render_is_sample = sample
+        self.render = RenderWorker(self.engine, self.media, path, self._plan(), start, end)
+        self.render.progress.connect(self._on_progress)
+        self.render.done.connect(self._on_render_done)
+        self.render.voiceProgress.connect(self._on_voice_progress)
+        self.done_row.hide()
+        self.progress.setRange(0, 0)
+        self.progress.show()
+        self.lbl_progress.setText("正在准备模型…")
+        self.lbl_progress.show()
+        self.stage.set_busy("正在渲染试看…" if sample else "")
+        self._refresh_actions()
+        self.render.start()
 
-        self.btn_render.setEnabled(False)
-        self.btn_cancel.setEnabled(True)
-        self.btn_reveal.setEnabled(False)
-        self.btn_play.setEnabled(False)
-        self.progress_bar.setValue(0)
-        self.lbl_status.setText("正在初始化模型并启动渲染...")
-
-        self.render_worker = _RenderWorker(
-            engine=self.engine,
-            target_path=self.target_path,
-            is_image_target=self.target_is_image,
-            output_path=out_path,
-            characters=dict(self.characters),
-            segments=list(self.segments),
-            default_char_id=self._selected_char_id(),
-            settings=self._collect_settings(),
-        )
-        self.render_worker.progress.connect(self._on_render_progress)
-        self.render_worker.finished.connect(self._on_render_finished)
-        self.render_worker.start()
-
-    def _on_cancel_render(self) -> None:
-        if self.render_worker is not None and self.render_worker.isRunning():
-            self.render_worker.cancel()
-            self.lbl_status.setText("正在安全取消渲染...")
-
-    def _on_render_progress(self, cur: int, tot: int, fps: float, preview, active_name: str) -> None:
-        pct = int(min(100, cur * 100 / max(tot, 1)))
-        self.progress_bar.setValue(pct)
-        rem = max(0, tot - cur) / max(fps, 0.1)
-        self.lbl_status.setText(
-            f"渲染中 {cur}/{tot} 帧 ({pct}%) · {fps:.1f} 帧/秒 · 约剩 {fmt_time(rem)} · 当前：{active_name}"
-        )
+    def _on_progress(self, current: int, total: int, speed: float, preview, name: str) -> None:
+        self.progress.setRange(0, total)
+        self.progress.setValue(current)
+        left = max(0, total - current) / max(speed, 0.01)
+        eta = f"{int(left // 60)} 分 {int(left % 60)} 秒" if left >= 60 else f"{int(left) + 1} 秒"
+        self.lbl_progress.setText(f"{current * 100 // max(total, 1)}% · 还要约 {eta}\n每秒 {speed:.1f} 帧 · 这一段：{name}")
         if preview is not None:
-            pm = bgr_to_qpixmap(preview, self.preview_label.width() - 8, self.preview_label.height() - 8)
-            self.preview_label.setPixmap(pm)
+            self.stage.set_live(preview)
 
-    def _on_render_finished(self, ok: bool, msg: str, out_path: str) -> None:
-        self.btn_render.setEnabled(True)
-        self.btn_cancel.setEnabled(False)
-        if ok and out_path:
-            self.last_output_path = out_path
-            self.progress_bar.setValue(100)
-            self.btn_reveal.setEnabled(True)
-            self.btn_play.setEnabled(True)
-            self.lbl_status.setText(f"✅ {msg} → {out_path}")
+    def _on_voice_progress(self, share: float, text: str) -> None:
+        self.progress.setRange(0, 1000)
+        self.progress.setValue(int(share * 1000))
+        self.lbl_progress.setText(f"第 1 步：{text} {share:.0%}\n接着换脸")
+        if self.render_is_sample:
+            self.stage.set_busy(f"{text}…")
+
+    def _on_render_done(self, ok: bool, message: str, path: str) -> None:
+        self.render.wait()
+        self.render = None
+        self.progress.hide()
+        self.stage.set_busy("")
+        self.result = None
+        if ok and self.render_is_sample:
+            self._drop_sample()
+            self.sample_path = path
+            self.lbl_progress.hide()
+            self._play(path, loop=True)
+        elif ok:
+            self.last_output = path
+            self.lbl_progress.setText(message)
+            self.done_row.show()
+            self.btn_play.setVisible(path.endswith(".mp4"))
         else:
-            self.lbl_status.setText(f"⚠️ {msg}")
+            self.lbl_progress.setText(message)
+        self._refresh_actions()
+        self._request_preview(True)
 
-    def _on_reveal_output(self) -> None:
-        if self.last_output_path and os.path.exists(self.last_output_path):
-            subprocess.Popen(["open", "-R", self.last_output_path])
+    # ── Playback inside the stage ────────────────────────────────────────
 
-    def _on_play_output(self) -> None:
-        if self.last_output_path and os.path.exists(self.last_output_path):
-            subprocess.Popen(["open", self.last_output_path])
-
-    # ── Webcam Handlers ──────────────────────────────────────────────────
-
-    def _on_toggle_webcam(self) -> None:
-        if self.webcam_worker is not None and self.webcam_worker.isRunning():
-            self.webcam_worker.stop()
-            self.webcam_worker.wait(3000)
-            self.webcam_worker = None
-            self.btn_cam_toggle.setText("开启摄像头")
-            self.btn_cam_toggle.setObjectName("")
-            self.btn_cam_toggle.style().polish(self.btn_cam_toggle)
-            self.lbl_live_fps.setText("已停止")
+    def _play(self, path: Optional[str], loop: bool) -> None:
+        if self.stage.playing:
+            self._stop_movie()
+        if not path or not os.path.isfile(path):
+            self._say("文件不在了", warn=True)
             return
+        self.player.setSource(QUrl.fromLocalFile(path))
+        self.player.setLoops(QMediaPlayer.Loops.Infinite if loop else 1)
+        self.stage.playing = True
+        self._show_play_state()
+        self.player.play()
+        self._say("正在播放原片，点画面或按空格停下" if self._playing_source else "正在播放换好的，点画面或按空格停下")
 
-        idx = self.cb_cam.currentIndex()
-        cam_id = self.cam_indices[idx] if 0 <= idx < len(self.cam_indices) else 0
-        self.webcam_worker = _WebcamWorker(self.engine, cam_id, 640, 480)
-        self._on_live_char_changed()
-        self._sync_live_options()
-        self.webcam_worker.frameReady.connect(self._on_live_frame)
-        self.webcam_worker.error.connect(self._on_live_error)
-        self.webcam_worker.start()
-        self.btn_cam_toggle.setText("停止摄像头")
-        self.btn_cam_toggle.setObjectName("danger")
-        self.btn_cam_toggle.style().polish(self.btn_cam_toggle)
+    def _toggle_source(self) -> None:
+        """Play the original from the playhead; the playhead follows and stays where it stops."""
+        if self.stage.playing:
+            self._stop_movie()
+        elif self.btn_play_source.isEnabled() and self.media is not None and not self.media.is_image:
+            near_end = self.timeline.position > self.media.duration - 0.2
+            self._start_at = 0 if near_end else int(self.timeline.position * 1000)
+            self._playing_source = True
+            self._play(self.media.path, loop=False)
 
-    def _on_live_char_changed(self) -> None:
-        if self.webcam_worker is None:
+    def _show_play_state(self) -> None:
+        name = "pause" if self.stage.playing else "play"
+        self.btn_play_source.setIcon(theme.icon(name, "onPrimary"))
+
+    def _on_player_position(self, ms: int) -> None:
+        if self._playing_source and self.stage.playing and ms > 0:
+            self.timeline.set_position(ms / 1000.0)
+            self.lbl_time.setText(fmt_time(self.timeline.position))
+
+    def _on_movie_frame(self, frame) -> None:
+        if self.stage.playing and frame.isValid():
+            self.stage.set_movie_frame(frame.toImage())
+
+    def _on_player_status(self, status) -> None:
+        if status == QMediaPlayer.MediaStatus.LoadedMedia and self._playing_source and self._start_at:
+            self.player.setPosition(self._start_at)
+        elif status in (QMediaPlayer.MediaStatus.EndOfMedia, QMediaPlayer.MediaStatus.InvalidMedia):
+            self._stop_movie()
+
+    def _stop_movie(self) -> None:
+        if not self.stage.playing:
             return
-        cid = self.cb_live_char.currentData()
-        char = self.characters.get(cid) if cid else None
-        self.webcam_worker.set_character(char)
+        source, self._playing_source = self._playing_source, False
+        self.stage.set_movie_frame(None)
+        self.player.stop()
+        self.player.setSource(QUrl())
+        self._show_play_state()
+        self._say(self._rule_text())
+        if source:
+            self._seek(self.timeline.position)
 
-    def _on_live_enh_changed(self, val: int) -> None:
-        self.lbl_live_enh.setText(f"{val}%")
-        self._sync_live_options()
+    def _drop_sample(self) -> None:
+        if self.sample_path and os.path.isfile(self.sample_path):
+            os.remove(self.sample_path)
+        self.sample_path = None
 
-    def _sync_live_options(self) -> None:
-        enh = self.cb_live_enhancer.currentData() or "None"
-        self.s_live_enh.setEnabled(enh != "None")
-        if self.webcam_worker is None:
+    # ── Camera ───────────────────────────────────────────────────────────
+
+    def _on_mode(self, key: str) -> None:
+        camera = key == "camera"
+        if camera and self._rendering():
+            self.mode.select("studio")
+            self._say("正在导出，等它完成再开摄像头", warn=True)
             return
-        self.webcam_worker.set_options(
-            async_mode=self.chk_live_async.isChecked(),
-            color_match=0.25,
-            mirror=self.chk_live_mirror.isChecked(),
-            enhancer=enh,
-            enhance_strength=self.s_live_enh.value() / 100.0,
-        )
+        self._stop_movie()
+        if not camera:
+            self._stop_camera()
+        self.centre.setCurrentIndex(1 if camera else (0 if self.media else 2))
+        self.inspector.setCurrentIndex(1 if camera else 0)
+        self.export_box.setVisible(not camera)
+        self.lbl_media.setVisible(not camera)
+        self.lbl_detail.setVisible(not camera)
+        self._refresh_actions()
+        if not camera:
+            self.backdrop.show_picture(self.result.frame if self.result is not None else None)
+        elif not self.camera_indices:
+            names = self._camera_names = _CameraNames()
+            names.ready.connect(self._on_camera_names)
+            threading.Thread(target=lambda: names.ready.emit(*list_macos_cameras()), daemon=True).start()
 
-    def _on_live_frame(self, frame, fps: float) -> None:
-        pm = bgr_to_qpixmap(frame, self.live_preview.width() - 8, self.live_preview.height() - 8)
-        self.live_preview.setPixmap(pm)
-        self.lbl_live_fps.setText(f"实时预览运行中 · {fps:.1f} FPS")
+    def _on_camera_names(self, indices, names) -> None:
+        self.camera_indices = list(indices)
+        self.cb_camera.clear()
+        self.cb_camera.addItems([re.sub(r" \(Camera \d+\)$", "", n) for n in names])
 
-    def _on_live_error(self, msg: str) -> None:
-        self.webcam_worker = None
-        self.btn_cam_toggle.setText("开启摄像头")
-        self.btn_cam_toggle.setObjectName("")
-        self.btn_cam_toggle.style().polish(self.btn_cam_toggle)
-        self.lbl_live_fps.setText(f"⚠️ {msg}")
-        QMessageBox.warning(self, "摄像头提示", msg)
+    def _live_settings(self, key: str) -> RenderSettings:
+        return RenderSettings(enhancer="None", color_match=self.s_live_color.value() / 100.0, **LIVE_LOOKS[key])
+
+    def _configure_camera(self, *_args) -> None:
+        if self.camera is not None:
+            key = "fine" if self.live_look.buttons["fine"].isChecked() else "smooth"
+            char = self.characters.get(self._active_id() or "")
+            self.camera.configure(char, self._live_settings(key), self.chk_mirror.isChecked())
+
+    def _toggle_camera(self) -> None:
+        if self.camera is not None:
+            self._stop_camera()
+            return
+        index = self.cb_camera.currentIndex()
+        self.camera = CameraWorker(self.engine, self.camera_indices[index] if 0 <= index < len(self.camera_indices) else 0)
+        self._configure_camera()
+        self.camera.frameReady.connect(self._on_live_frame)
+        self.camera.error.connect(self._on_camera_error)
+        self.camera.snapped.connect(self._on_snapped)
+        self.camera.recorded.connect(self._on_recorded)
+        self._live_count, self._live_note = 0, ""
+        self.camera.start()
+        self.cb_camera.setEnabled(False)
+        self.live_bar.show()
+        self.live.set_busy("正在打开摄像头…")
+
+    def _stop_camera(self) -> None:
+        if self.camera is None:
+            return
+        camera, self.camera = self.camera, None
+        camera.stop()
+        camera.wait(20000)
+        self.recording_path = ""
+        self.btn_record.setText("录一段")
+        self.cb_camera.setEnabled(True)
+        self.live_bar.hide()
+        self.live.set_busy("")
+        self.lbl_live.setText("")
+        self.live.clear()
+
+    def _on_live_frame(self, frame, fps: float, delay: float) -> None:
+        if self.camera is None:
+            return
+        self.live.set_busy("● 正在录" if self.recording_path else "")
+        self.live.set_live(frame)
+        if self._live_count % 45 == 0:
+            self.backdrop.show_picture(frame, fade=self._live_count > 0)
+        self._live_count += 1
+        if self._live_count % 8 == 0:
+            self.lbl_live.setText(self._live_note or f"每秒 {fps:.0f} 帧 · 延迟 {delay:.0f} 毫秒")
+
+    def _on_camera_error(self, text: str) -> None:
+        self._stop_camera()
+        self.lbl_live.setText(text)
+
+    def _capture_path(self, ext: str) -> str:
+        os.makedirs(self.output_dir, exist_ok=True)
+        return os.path.join(self.output_dir, f"摄像头_{datetime.now():%m%d-%H%M%S}{ext}")
+
+    def _snap(self) -> None:
+        if self.camera is None:
+            return
+        try:
+            path = self._capture_path(".png")
+        except OSError:
+            self._live_note = "存不了，先到「视频 / 图片」里换个文件夹"
+            return
+        settings = look_settings("natural", "None")
+        settings.color_match = self.s_live_color.value() / 100.0
+        self.camera.snap(path, settings)
+        self._live_note = "正在存照片…"
+
+    def _on_snapped(self, path: str) -> None:
+        self._live_note = f"照片存好了：{path.replace(os.path.expanduser('~'), '~', 1)}" if path else "照片没存成功"
+        QTimer.singleShot(5000, lambda: setattr(self, "_live_note", ""))
+
+    def _toggle_recording(self) -> None:
+        if self.camera is None:
+            return
+        if self.recording_path:
+            self.btn_record.setEnabled(False)
+            self._live_note = "正在存这一段…"
+            threading.Thread(target=self.camera.stop_recording, daemon=True).start()
+            return
+        try:
+            self.recording_path = self._capture_path("_原片.mp4")
+        except OSError:
+            self._live_note = "存不了，先到「视频 / 图片」里换个文件夹"
+            return
+        self.camera.start_recording(self.recording_path)
+        self.btn_record.setText("停下，去导出")
+
+    def _on_recorded(self, path: str, sound: bool) -> None:
+        self.recording_path = ""
+        self.btn_record.setText("录一段")
+        self.btn_record.setEnabled(True)
+        self._live_note = ""
+        if self.camera is None:
+            return  # the camera was closed instead; the film is in the output folder
+        if not path:
+            self._live_note = "这一段没录成功，再试一次"
+            return
+        self.mode.select("studio")
+        self._on_mode("studio")
+        self._open_media(path)
+        if not sound:
+            QMessageBox.information(self, "这一段没有声音", "麦克风没打开，只录到了画面。\n要录声音，到「系统设置 → 隐私与安全性 → 麦克风」里允许后再录。")
+
+    # ── Closing ──────────────────────────────────────────────────────────
 
     def closeEvent(self, event) -> None:
-        if self.webcam_worker is not None and self.webcam_worker.isRunning():
-            self.webcam_worker.stop()
-            self.webcam_worker.wait(2000)
-        if self.render_worker is not None and self.render_worker.isRunning():
-            self.render_worker.cancel()
-            self.render_worker.wait(3000)
+        if self._rendering():
+            box = QMessageBox(self)
+            box.setText("还在导出，要停下来退出吗？")
+            quit_button = box.addButton("停止并退出", QMessageBox.ButtonRole.DestructiveRole)
+            box.addButton("继续导出", QMessageBox.ButtonRole.RejectRole)
+            box.exec()
+            if box.clickedButton() is not quit_button:
+                event.ignore()
+                return
+            if self.render is not None:
+                self.render.cancel()
+                self.render.wait(15000)
+        self._stop_camera()
+        self.player.stop()
+        self._drop_sample()
+        self._save_prefs()
+        self.worker.quit_soon()
+        self.worker.wait(10000)
+        for thread in list(self._threads):
+            thread.requestInterruption()
+            thread.wait(3000)
         event.accept()
 
 
 def main() -> None:
     app = QApplication(sys.argv)
-    app.setStyleSheet(STYLESHEET)
-    win = FaceCraftWindow()
-    win.show()
+    app.setApplicationName("换脸工坊")
+    theme.apply_scheme(app)
+    window = FaceCraftWindow()
+    window.show()
     sys.exit(app.exec())
 
 
