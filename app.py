@@ -56,17 +56,18 @@ ENHANCER_LABELS = {"None": "不用", "GPEN-512": "GPEN（慢，对比更强）",
 SMOOTHERS = ("GFPGAN-1024", "GPEN-512")
 # extra clarity, colour, mouth, sharpness, then what the look itself does to every face
 PRESETS = {
-    "natural": (0, 35, 0, 0, dict(detail=2, texture=1.0)),
-    "sharp": (55, 35, 0, 0, dict(detail=2, texture=1.0)),
-    "fast": (0, 35, 0, 0, dict(texture=1.0)),
+    "natural": (0, 35, 0, 0, dict(detail=2, texture=1.0, occlusion=True)),
+    "sharp": (55, 35, 0, 0, dict(detail=2, texture=1.0, occlusion=True)),
+    "fast": (0, 35, 0, 0, dict(texture=1.0, occlusion=True)),
 }
 LOOKS = [
     ("natural", "自然", "真实皮肤", "毛孔和发丝都留着，最像真人。推荐"),
     ("sharp", "精修", "五官更清楚", "在自然的基础上再修一遍，适合特写，会慢一倍左右"),
     ("fast", "快速", "先出小样", "比自然快几倍，先看看整体"),
 ]
+# Hands and hair in front of the face cost the smooth preview a fifth of its speed, so only the others mind them.
 # The camera has its own quality, so trying things out live never changes how films are exported.
-LIVE_LOOKS = {"smooth": dict(texture=1.0), "fine": dict(detail=2)}
+LIVE_LOOKS = {"smooth": dict(texture=1.0), "fine": dict(detail=2, occlusion=True)}
 
 
 def look_settings(key: str, enhancer: str) -> RenderSettings:

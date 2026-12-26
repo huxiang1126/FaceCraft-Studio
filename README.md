@@ -68,6 +68,14 @@ pip install -r requirements.txt
 - **必选换脸模型**：[inswapper_128_fp16.onnx](https://huggingface.co/hacksider/deep-live-cam/blob/main/inswapper_128_fp16.onnx)
 - **可选高清修复模型**：[gfpgan-1024.onnx](https://huggingface.co/hacksider/deep-live-cam/blob/main/gfpgan-1024.onnx) 或 `GPEN-BFR-512.onnx`
 
+- **可选挡脸识别模型**：手、头发、衣服挡在脸前面时保留原样，不再被新脸盖住。用谷歌 MediaPipe 的 [selfie_multiclass_256x256.tflite](https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite)（约 16 MB，Apache-2.0），下载后转一次格式（需要 `onnx`，装 `insightface` 时已经带上）：
+
+  ```bash
+  python tools/convert_occlusion.py selfie_multiclass_256x256.tflite models/selfie_multiclass_256x256.onnx
+  ```
+
+  没有这个文件也能正常换脸。实时预览的「流畅」档为了帧数不使用它。
+
 （`buffalo_l` 检测与特征提取模型会在首次运行时由 `insightface` 自动下载到 `~/.insightface/models/buffalo_l/`。）
 
 ### 3. 启动应用

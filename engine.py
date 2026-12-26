@@ -56,6 +56,8 @@ DEFAULT_MODELS_DIR = _resolve_default_models_dir()
 COREML_CACHE_DIR = os.path.expanduser("~/Library/Caches/FaceCraft Studio/coreml")
 if shutil.which("ffmpeg") is None:  # apps opened from the Finder do not see Homebrew
     os.environ["PATH"] = os.pathsep.join(["/opt/homebrew/bin", "/usr/local/bin", os.environ.get("PATH", "")])
+PARSER_DIRS = [os.path.join(os.path.dirname(os.path.abspath(__file__)), "models"),
+               os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "FaceCraftOcclusion"))]
 IS_APPLE_SILICON = platform.system() == "Darwin" and platform.machine() == "arm64"
 
 # Standard FFHQ 5-point template for 512x512 enhancers
@@ -154,6 +156,7 @@ class RenderSettings:
     opacity: float = 1.0  # 0.0-1.0 overall swap strength
     detail: int = 1  # 2 = swap at twice the resolution when the face is big enough to show it (4x the work)
     texture: float = 0.0  # 0.0-1.0 bring back pores and hair strands from the original picture (nearly free)
+    occlusion: bool = False  # keep hands, hair and clothes that are in front of the face (needs the parser model)
 
 
 def list_macos_cameras() -> Tuple[List[int], List[str]]:
@@ -285,7 +288,8 @@ def _align_crop(frame: np.ndarray, M: np.ndarray, size: int) -> np.ndarray:
     return cv2.resize(big, (size, size), interpolation=cv2.INTER_AREA)
 
 
-def _apply_lab_color_match(fake_bgr: np.ndarray, target_bgr: np.ndarray, strength: float) -> np.ndarray:
+def _apply_lab_color_match(fake_bgr: np.ndarray, target_bgr: np.ndarray, strength: float,
+                           visible: Optional[np.ndarray] = None) -> np.ndarray:
     """Subtle LAB color & luminance transfer from target crop onto swapped crop."""
     if strength <= 0.01:
         return fake_bgr
@@ -296,6 +300,10 @@ def _apply_lab_color_match(fake_bgr: np.ndarray, target_bgr: np.ndarray, strengt
         h, w = fake_bgr.shape[:2]
         mask = np.zeros((h, w), dtype=np.uint8)
         cv2.ellipse(mask, (w // 2, h // 2), (int(w * 0.36), int(h * 0.36)), 0, 0, 360, 255, -1)
+        if visible is not None:  # a sweater over the chin must not colour the skin
+            bare = np.where(visible > 0.9, mask, 0).astype(np.uint8)
+            if cv2.countNonZero(bare) > 0.08 * cv2.countNonZero(mask):
+                mask = bare
         s_mean, s_std = cv2.meanStdDev(src_lab, mask=mask)
         t_mean, t_std = cv2.meanStdDev(tgt_lab, mask=mask)
         s_mean = s_mean.reshape((1, 1, 3))
@@ -330,6 +338,20 @@ def _settle_interleave(fake: np.ndarray, original: np.ndarray) -> np.ndarray:
     return np.clip(soft + np.clip(jump, -limit, limit), 0, 255).astype(np.uint8)
 
 
+def _follow_edges(mask: np.ndarray, picture: np.ndarray, radius: int, eps: float = 1e-3) -> np.ndarray:
+    """Guided filter: snap a rough mask to the outlines in the picture."""
+    guide = cv2.cvtColor(picture, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
+    mask = mask.astype(np.float32)
+    k = (2 * radius + 1, 2 * radius + 1)
+
+    def mean(v):
+        return cv2.blur(v, k)
+
+    mg, mm = mean(guide), mean(mask)
+    a = (mean(guide * mask) - mg * mm) / (mean(guide * guide) - mg * mg + eps)
+    return np.clip(mean(a) * guide + mean(mm - a * mg), 0.0, 1.0)
+
+
 def _restore_texture(fake: np.ndarray, small: np.ndarray, fine: np.ndarray, strength: float,
                      crispness: float = 0.45) -> np.ndarray:
     """Enlarge a swapped crop and add the fine structure of the original that the model cannot output.
@@ -360,6 +382,8 @@ class FaceCraftEngine:
         self._analysers: Dict[int, insightface.app.FaceAnalysis] = {}
         self._swapper = None
         self._enhancers: Dict[str, ort.InferenceSession] = {}
+        self._parser: Optional[ort.InferenceSession] = None
+        self._parser_missing = False
         self._soft_alpha_cache: Dict[int, np.ndarray] = {}
         self._enh_mask_cache: Dict[Tuple[int, float], np.ndarray] = {}
 
@@ -458,6 +482,53 @@ class FaceCraftEngine:
                     model_path, providers=_coreml_providers()
                 )
             return self._swapper
+
+    def has_parser(self) -> bool:
+        return self._parser_path() is not None
+
+    def _parser_path(self) -> Optional[str]:
+        name = "selfie_multiclass_256x256.onnx"
+        return self._pick_model(name) or next(
+            (p for p in (os.path.join(d, name) for d in PARSER_DIRS) if os.path.isfile(p)), None)
+
+    def get_parser(self) -> Optional[ort.InferenceSession]:
+        """The hair / hand / face / clothes model, or None when it is not installed."""
+        with self._lock:
+            if self._parser is None and not self._parser_missing:
+                path = self._parser_path()
+                if path is None:
+                    self._parser_missing = True
+                    return None
+                opts = ort.SessionOptions()
+                opts.intra_op_num_threads = 4
+                self._parser = ort.InferenceSession(path, sess_options=opts, providers=["CPUExecutionProvider"])
+            return self._parser
+
+    def visible_face(self, frame: np.ndarray, kps: np.ndarray):
+        """How much of each pixel around the face is not covered by a hand, hair or clothes.
+
+        Returns (mask 0-1, matrix from frame to mask), or None without the model.
+        """
+        parser = self.get_parser()
+        if parser is None:
+            return None
+        # The face fills the middle half of the picture, so hands and collars around it are seen too.
+        M = face_align.estimate_norm(kps, 128).astype(np.float64)
+        M[:, 2] += 64.0
+        crop = _align_crop(frame, M, 256)
+        x = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB).astype(np.float32)[None] / 127.5 - 1.0
+        logits = parser.run(None, {parser.get_inputs()[0].name: x})[0][0]
+        prob = np.exp(logits - logits.max(axis=2, keepdims=True))
+        prob /= prob.sum(axis=2, keepdims=True)
+        # Doubtful hair (a temple, a brow) stays with the new face; doubtful cloth and hands do not.
+        covered = np.minimum(0.75 * prob[:, :, 1] + 1.1 * (prob[:, :, 2] + prob[:, :, 4]), 1.0)
+        shrink = 1.0 / max(float(np.sqrt(abs(np.linalg.det(M[:, :2])))), 1e-6)
+        if shrink >= 1.5:  # a big face: follow the real edges at twice the size
+            M = _scale_affine(M, 2)
+            crop = _align_crop(frame, M, 512)
+            covered = cv2.resize(covered, (512, 512), interpolation=cv2.INTER_LINEAR)
+        covered = _follow_edges(covered, crop, radius=crop.shape[0] // 64)
+        return np.clip(1.0 - (covered - 0.15) / 0.5, 0.0, 1.0), M
 
     def get_enhancer(self, name: str) -> Optional[ort.InferenceSession]:
         if name == "None":
@@ -720,11 +791,13 @@ class FaceCraftEngine:
         smoother: Optional[TemporalKeypointSmoother] = None,
         character: Optional[CharacterProfile] = None,
         targets: Optional[List[Tuple[np.ndarray, CharacterProfile]]] = None,
+        seen: Optional[list] = None,
     ) -> np.ndarray:
         """Swap faces in `frame`; returns the very same array when nothing was swapped.
 
         With `targets` (landmarks + character per face) detection is skipped. Without it the
-        largest face becomes `character` / `source_embedding`.
+        largest face becomes `character` / `source_embedding`. `seen` may hold a ready
+        `visible_face` result per target.
         """
         if frame is None:
             return frame
@@ -743,16 +816,36 @@ class FaceCraftEngine:
                 character = CharacterProfile(embedding=source_embedding)
             targets = [(kps, character)]
         out = frame
-        for kps, char in targets:
+        ready = seen
+        for index, (kps, char) in enumerate(targets):
             vector = char.resolve_embedding(_estimate_yaw_from_kps(kps))
-            if vector is not None:
+            if vector is None:
+                continue
+            seen = None
+            if settings.occlusion:
+                seen = ready[index] if ready is not None else self.visible_face(frame, kps)
+            if seen is None:
                 out = self._swap_one(frame, out, kps, vector, settings)
+                continue
+            mask, M = seen
+            inv = cv2.invertAffineTransform(M)
+            n = mask.shape[0]
+            box = cv2.transform(np.array([[[0, 0], [n, 0], [n, n], [0, n]]], np.float64), inv)[0]
+            x1, y1 = np.maximum(np.floor(box.min(axis=0)).astype(int), 0)
+            x2, y2 = np.minimum(np.ceil(box.max(axis=0)).astype(int), (frame.shape[1], frame.shape[0]))
+            before = out[y1:y2, x1:x2].copy()
+            out = self._swap_one(frame, out, kps, vector, settings, seen)
+            if x2 > x1 and y2 > y1:
+                inv[:, 2] -= (x1, y1)
+                keep = cv2.warpAffine(mask, inv, (int(x2 - x1), int(y2 - y1)), borderValue=1.0)
+                region = out[y1:y2, x1:x2]
+                out[y1:y2, x1:x2] = cv2.blendLinear(region, before, keep, 1.0 - keep)
         if out is not frame and settings.opacity < 0.99:
             out = cv2.addWeighted(frame, 1.0 - settings.opacity, out, settings.opacity, 0)
         return out
 
     def _swap_one(self, frame: np.ndarray, base: np.ndarray, kps: np.ndarray,
-                  active_emb: np.ndarray, settings: RenderSettings) -> np.ndarray:
+                  active_emb: np.ndarray, settings: RenderSettings, seen=None) -> np.ndarray:
         """Swap one face of `frame`, painting onto `base` (which may hold earlier swaps)."""
         swapper = self.get_swapper()
 
@@ -783,7 +876,12 @@ class FaceCraftEngine:
 
         # Subtle LAB color/lighting transfer on aligned crop
         if settings.color_match > 0.01:
-            bgr_fake = _apply_lab_color_match(bgr_fake, aimg, settings.color_match)
+            visible = None
+            if seen is not None:
+                to_mask = np.vstack([seen[1], [0, 0, 1]]) @ np.vstack([cv2.invertAffineTransform(M), [0, 0, 1]])
+                visible = cv2.warpAffine(seen[0], to_mask[:2], (input_size, input_size),
+                                         flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+            bgr_fake = _apply_lab_color_match(bgr_fake, aimg, settings.color_match, visible)
 
         if settings.texture > 0.01 and shrink / fine >= 1.2:
             grow = 4 if shrink / fine >= 2.5 else 2

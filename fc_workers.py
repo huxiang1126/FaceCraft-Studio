@@ -429,20 +429,22 @@ class CameraWorker(QThread):
                 try:
                     stamp, frame = captured.get(timeout=0.2)
                     with self._lock:
-                        character, mirror = self._character, self._mirror
+                        character, mirror, careful = self._character, self._mirror, self._settings.occlusion
                     if mirror != flipped:
                         smoother.reset()
                         flipped = mirror
                     if mirror:
                         frame = cv2.flip(frame, 1)
-                    kps = None
+                    kps = seen = None
                     if character is not None:
                         faces = self.engine.detect_faces(frame, 320)
                         if faces:
                             kps = smoother.smooth(faces[0].kps)
+                            if careful:  # done here, while the previous picture is being swapped
+                                seen = [self.engine.visible_face(frame, kps)]
                         else:
                             smoother.reset()
-                    self._replace(located, (stamp, frame, kps))
+                    self._replace(located, (stamp, frame, kps, seen))
                 except queue.Empty:
                     continue
                 except Exception as exc:
@@ -458,13 +460,13 @@ class CameraWorker(QThread):
                 if problem:
                     raise RuntimeError(problem[0])
                 try:
-                    stamp, frame, kps = located.get(timeout=0.2)
+                    stamp, frame, kps, seen = located.get(timeout=0.2)
                 except queue.Empty:
                     continue
                 with self._lock:
                     character, settings, snap, self._snap = self._character, self._settings, self._snap, None
                 targets = [(kps, character)] if character is not None and kps is not None else []
-                shown = self.engine.swap_frame(frame, None, settings, targets=targets) if targets else frame
+                shown = self.engine.swap_frame(frame, None, settings, targets=targets, seen=seen) if targets else frame
                 now = time.perf_counter()
                 fps = 0.9 * fps + 0.1 / max(now - last, 1e-3) if fps else 1.0 / max(now - last, 1e-3)
                 last = now
